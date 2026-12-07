@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StateGov · Quote desk</title>
+<style>
+  :root {
+    --paper: #F4EFE7; --ink: #1F1812; --muted: #6E6152; --line: #DDD3C4; --brass: #D9A23C; --warn: #A4471F; --card: #FBF8F3;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #16110D; --ink: #EFE6D8; --muted: #A39582; --line: #2E251D; --warn: #E08A5E; --card: #1E1812; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .num { font-variant-numeric: tabular-nums; }
+  header { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .mark { font-weight: 700; } .mark b { color: var(--brass); }
+  form { display: flex; gap: 6px; flex: 1; }
+  input[type=search] { flex: 1; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  input[type=search]:focus { outline: 2px solid var(--brass); outline-offset: -1px; }
+  button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--brass); }
+  button:disabled { opacity: .45; cursor: default; }
+  .recent-q { padding: 4px 14px 0; display: flex; gap: 6px; flex-wrap: wrap; }
+  .recent-q button { font-size: 12px; padding: 1px 8px; border-radius: 999px; }
+  .layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 54px); }
+  aside { border-right: 1px solid var(--line); padding: 8px 0; overflow: auto; max-height: calc(100vh - 54px); }
+  aside h2, main h2 { margin: 6px 14px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  aside button.row { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; padding: 6px 14px; border-bottom: 1px solid var(--line); }
+  aside button.row[aria-current=true] { background: var(--card); box-shadow: inset 3px 0 var(--brass); }
+  aside .date { color: var(--muted); font-size: 12px; }
+  main { padding: 8px 14px 24px; overflow: auto; max-height: calc(100vh - 54px); }
+  .caveat { border-left: 3px solid var(--brass); padding: 6px 10px; margin: 6px 0 12px; background: var(--card); font-size: 13px; }
+  .hit { padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .hit .meta { display: flex; gap: 8px; align-items: baseline; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .hit .meta a { color: var(--muted); }
+  .hit .line { margin: 4px 0; white-space: pre-wrap; }
+  .hit .acts { display: flex; gap: 6px; }
+  .badge { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; border: 1px solid var(--brass); color: var(--brass); border-radius: 3px; padding: 0 4px; }
+  .absent { color: var(--warn); padding: 8px 0; }
+  .empty { color: var(--muted); padding: 8px 0; }
+  .disabled { margin: 32px auto; max-width: 520px; padding: 16px; border: 1px dashed var(--line); border-radius: 8px; }
+  .disabled strong { display: block; margin-bottom: 4px; }
+  .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); max-width: 560px; background: var(--card); border: 1px solid var(--brass); border-radius: 8px; padding: 10px 14px; font-size: 13px; box-shadow: 0 4px 18px rgba(0,0,0,.18); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">State<b>Gov</b></span>
+  <form id="search-form">
+    <input type="search" id="q" placeholder="Exact phrase, e.g. dispensing fee" minlength="2" autocomplete="off" aria-label="Search transcripts">
+    <button id="go" type="submit">Search</button>
+  </form>
+</header>
+<div class="recent-q" id="recent-q"></div>
+
+<div class="disabled" id="disabled" hidden>
+  <strong id="disabled-title">StateGov is not connected</strong>
+  <span id="disabled-reason"></span>
+</div>
+
+<div class="layout" id="layout" hidden>
+  <aside>
+    <h2>Recent hearings</h2>
+    <div id="hearings"></div>
+  </aside>
+  <main>
+    <h2 id="results-title">Results</h2>
+    <div class="caveat" id="caveat"></div>
+    <div id="results"></div>
+    <button id="more" hidden>Load more</button>
+  </main>
+</div>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+/* ── StateGov connector adapter ───────────────────────────────────────────────
+ * Calls a StateGov MCP tool through whatever bridge the host injects. No bridge
+ * name is assumed to be real: the candidates below are unverified, and each one
+ * must be confirmed on a real Claude Desktop build before listing (see
+ * docs/claude-directory-checklist.md). A test harness can inject
+ * window.STATEGOV_BRIDGE = { callTool(name, args) }. With no bridge the app shows
+ * a disabled state and never sample data.
+ */
+const SG = (() => {
+  const SERVER = 'StateGov';
+  const CANDIDATES = [
+    ['window.STATEGOV_BRIDGE.callTool', () => window.STATEGOV_BRIDGE, (b) => b.callTool && ((n, a) => b.callTool(n, a))],
+    ['window.cowork.callMcpTool (unverified)', () => window.cowork, (b) => b.callMcpTool && ((n, a) => b.callMcpTool({ server: SERVER, tool: n, arguments: a }))],
+    ['window.claude.callTool (unverified)', () => window.claude, (b) => b.callTool && ((n, a) => b.callTool({ server: SERVER, name: n, arguments: a }))],
+  ];
+  class ToolError extends Error {
+    constructor(code, message, retryAfter) { super(message); this.code = code; this.retryAfter = retryAfter; }
+  }
+  function bridge() {
+    for (const [label, get, make] of CANDIDATES) {
+      try { const b = get(); const fn = b && make(b); if (typeof fn === 'function') return { label, fn }; } catch { /* next */ }
+    }
+    return null;
+  }
+  function textOf(raw) {
+    const part = Array.isArray(raw?.content) ? raw.content.find((c) => c?.type === 'text') : null;
+    return part ? part.text : null;
+  }
+  function parse(raw) {
+    if (raw?.isError) {
+      const text = textOf(raw) ?? '';
+      let err = null;
+      try { err = JSON.parse(text)?.error ?? null; } catch { /* plain text */ }
+      throw new ToolError(err?.code ?? 'service_unavailable', err?.message ?? (text || 'The tool refused the call.'), err?.retry_after);
+    }
+    if (raw && typeof raw === 'object' && 'result' in raw && 'provenance' in raw) return raw;
+    if (raw?.structuredContent?.result !== undefined) return raw.structuredContent;
+    const text = textOf(raw);
+    if (text === null) throw new ToolError('service_unavailable', 'The tool answered with no content.');
+    try { return JSON.parse(text); } catch { throw new ToolError('service_unavailable', text); }
+  }
+  async function call(name, args = {}) {
+    const b = bridge();
+    if (!b) throw new ToolError('no_bridge', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+    return parse(await b.fn(name, args));
+  }
+  const isAbsent = (v) => v && typeof v === 'object' && v.available === false;
+  /** Public URL links from provenance, keyed by source_id. substrate_path is never a link. */
+  function links(provenance) {
+    const map = new Map();
+    for (const p of Array.isArray(provenance) ? provenance : []) {
+      if (p?.locator?.kind === 'url' && /^https?:\/\//.test(p.locator.url)) map.set(p.source_id, p.locator.url);
+    }
+    return map;
+  }
+  return { call, isAbsent, links, ToolError, available: () => bridge() !== null };
+})();
+
+/* ── App ─────────────────────────────────────────────────────────────────── */
+const SPEAKER_CAVEAT = 'These lines do not say who is speaking. Speaker names in StateGov come from voice matching unless a person confirmed them, and voice matching can be wrong, so check who is speaking in StateGov before you clip, quote or share a moment.';
+const APP_BASE = 'https://app.stategov.io';
+const SEED = new URLSearchParams(location.search).get('q') || '';
+const KEY = 'stategov.quotedesk.v1';
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeUrl = (u) => (typeof u === 'string' && /^https:\/\//.test(u) ? u : null);
+const provisional = new Map(); // hearing_id -> boolean, only when a tool said so
+const hearingMeta = new Map(); // hearing_id -> { title, date, official }
+let current = null; // { kind: 'search'|'hearing', ... }
+let history = [];
+try { history = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch { history = []; }
+
+function hms(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+const jump = (id, ms) => `${APP_BASE}/#/hearing/${encodeURIComponent(id)}?t=${Math.floor(ms / 1000)}`;
+
+function disabled(title, reason) {
+  $('layout').hidden = true;
+  $('disabled').hidden = false;
+  $('disabled-title').textContent = title;
+  $('disabled-reason').textContent = reason;
+  $('go').disabled = true;
+  $('q').disabled = true;
+}
+
+function toast(html, ms = 6000) {
+  $('toast').innerHTML = html;
+  $('toast').hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => { $('toast').hidden = true; }, ms);
+}
+
+function fail(err, where) {
+  if (err?.code === 'no_bridge') return disabled('StateGov is not connected', err.message);
+  if (['unauthenticated', 'credential_revoked', 'subscription_lapsed', 'scope_not_in_tier'].includes(err?.code)) {
+    return disabled('StateGov refused this connection', err.message);
+  }
+  if (err?.code === 'rate_limited' && err.retryAfter) {
+    $('go').disabled = true;
+    let left = err.retryAfter;
+    const tick = () => { $('go').textContent = left > 0 ? `Wait ${left}s` : 'Search'; if (left-- <= 0) { $('go').disabled = false; return; } setTimeout(tick, 1000); };
+    tick();
+  }
+  $('results').innerHTML = `<div class="absent">${esc(where)}: ${esc(err?.message ?? 'failed')}</div>`;
+}
+
+function badges(id, official) {
+  return [
+    provisional.get(id) === true ? '<span class="badge">Provisional</span>' : '',
+    official === false ? '<span class="badge">Non-official</span>' : '',
+  ].join(' ');
+}
+
+function hitHtml(h, i) {
+  const link = jump(h.hearing_id, h.start_ms);
+  return `<div class="hit">
+    <div class="meta num"><span>${esc(h.title)}</span><span>${esc(h.date ?? '')}</span><a href="${esc(link)}" target="_blank" rel="noopener">[${hms(h.start_ms)}]</a>${badges(h.hearing_id, h.official)}${h.source ? `<a href="${esc(h.source)}" target="_blank" rel="noopener">Source</a>` : ''}</div>
+    <div class="line">${esc(h.text)}</div>
+    <div class="acts"><button data-copy="${i}">Copy quote</button></div>
+  </div>`;
+}
+
+function renderHits(hits, title, emptyText) {
+  current = { ...current, hits };
+  $('results-title').textContent = title;
+  $('results').innerHTML = hits.length ? hits.map(hitHtml).join('') : `<div class="empty">${esc(emptyText)}</div>`;
+}
+
+async function loadHearings() {
+  try {
+    const { result } = await SG.call('list_recent_hearings', { limit: 200 });
+    const rows = Array.isArray(result?.hearings) ? result.hearings : Array.isArray(result) ? result : [];
+    for (const h of rows) {
+      if (typeof h.transcript_provisional === 'boolean') provisional.set(h.hearing_id, h.transcript_provisional);
+      hearingMeta.set(h.hearing_id, { title: h.title, date: h.date, official: h.official });
+    }
+    $('hearings').innerHTML = rows.length
+      ? rows.map((h) => `<button class="row" data-hearing="${esc(h.hearing_id)}"><div>${esc(h.title ?? h.hearing_id)} ${badges(h.hearing_id, h.official)}</div><div class="date num">${esc(h.date ?? '')}${h.has_transcript === false ? ' · no transcript yet' : ''}</div></button>`).join('')
+      : '<div class="empty" style="padding:6px 14px">No recorded hearings.</div>';
+    return rows;
+  } catch (err) {
+    if (err?.code === 'no_bridge') { fail(err); return null; }
+    $('hearings').innerHTML = `<div class="absent" style="padding:6px 14px">list_recent_hearings: ${esc(err?.message ?? 'failed')}</div>`;
+    return [];
+  }
+}
+
+async function search(q) {
+  q = q.trim();
+  if (q.length < 2) return;
+  current = { kind: 'search', q };
+  $('more').hidden = true;
+  $('results').innerHTML = '<div class="empty">Searching</div>';
+  history = [q, ...history.filter((x) => x !== q)].slice(0, 5);
+  try { localStorage.setItem(KEY, JSON.stringify(history)); } catch { /* ignored */ }
+  renderHistory();
+  try {
+    const { result, provenance } = await SG.call('search_transcripts', { q, limit: 50 });
+    if (SG.isAbsent(result)) { $('results').innerHTML = `<div class="absent">Not available. ${esc(result.reason)}</div>`; return; }
+    const links = SG.links(provenance);
+    const hits = (result.hits ?? []).map((h) => ({
+      hearing_id: h.hearing_id, title: h.hearing_title, date: h.hearing_date, start_ms: h.start_ms, text: h.text, official: h.official,
+      source: [...links.entries()].find(([k]) => k === `${h.hearing_id}:${h.start_ms}` || k.startsWith(`${h.hearing_id}:${h.start_ms}#`))?.[1] ?? null,
+    }));
+    renderHits(hits, `${result.total ?? hits.length} lines for "${q}"`, `No line contains "${q}". Try a shorter or different phrase.`);
+  } catch (err) { fail(err, 'search_transcripts'); }
+}
+
+async function openHearing(id, start = 0) {
+  document.querySelectorAll('aside button.row').forEach((b) => b.setAttribute('aria-current', String(b.dataset.hearing === id)));
+  try {
+    const { result, provenance } = await SG.call('get_hearing_transcript', { hearing_id: id, start_segment: start, max_segments: 100 });
+    if (result?.available === false) {
+      current = { kind: 'hearing', id, hits: [] };
+      $('more').hidden = true;
+      $('results-title').textContent = result.title ?? id;
+      $('results').innerHTML = `<div class="absent">Not available. ${esc(result.reason)}</div>`;
+      return;
+    }
+    if (typeof result.transcript_provisional === 'boolean') provisional.set(id, result.transcript_provisional);
+    const source = [...SG.links(provenance).values()][0] ?? null;
+    const hits = (result.segments ?? []).map((s) => ({ hearing_id: result.hearing_id ?? id, title: result.title, date: result.date, start_ms: s.start_ms, text: s.text, official: result.official, source }));
+    const prior = start > 0 && current?.kind === 'hearing' && current.id === id ? current.hits : [];
+    current = { kind: 'hearing', id };
+    renderHits([...prior, ...hits], result.title ?? id, 'This transcript has no lines.');
+    if (result.provisional) $('results').insertAdjacentHTML('afterbegin', `<div class="absent">${esc(result.provisional)}</div>`);
+    const next = result.page?.next_start_segment;
+    $('more').hidden = next === null || next === undefined;
+    $('more').onclick = () => openHearing(id, next);
+  } catch (err) { fail(err, 'get_hearing_transcript'); }
+}
+
+async function copyQuote(i) {
+  const h = current?.hits?.[i];
+  if (!h) return;
+  if (!provisional.has(h.hearing_id)) {
+    try {
+      const { result } = await SG.call('get_hearing_transcript', { hearing_id: h.hearing_id, max_segments: 1 });
+      if (typeof result?.transcript_provisional === 'boolean') provisional.set(h.hearing_id, result.transcript_provisional);
+    } catch { /* fall through: copy says the state is unchecked */ }
+  }
+  const p = provisional.get(h.hearing_id);
+  const lines = [
+    `"${h.text}"`,
+    `${h.title ?? h.hearing_id}, ${h.date ?? 'date not given'}, [${hms(h.start_ms)}]`,
+    jump(h.hearing_id, h.start_ms),
+  ];
+  if (p === true) lines.push('Provisional transcript');
+  if (p === undefined) lines.push('Provisional status not confirmed; check in StateGov');
+  if (h.official === false) lines.push('Non-official recording');
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    toast(`<strong>Copied.</strong> ${esc(SPEAKER_CAVEAT)}`, 9000);
+  } catch {
+    toast('The host blocked clipboard access.');
+  }
+}
+
+function renderHistory() {
+  $('recent-q').innerHTML = history.map((q) => `<button data-q="${esc(q)}">${esc(q)}</button>`).join('');
+}
+
+$('caveat').textContent = SPEAKER_CAVEAT;
+$('search-form').addEventListener('submit', (e) => { e.preventDefault(); search($('q').value); });
+$('recent-q').addEventListener('click', (e) => { const q = e.target.closest('[data-q]')?.dataset.q; if (q) { $('q').value = q; search(q); } });
+$('hearings').addEventListener('click', (e) => { const id = e.target.closest('[data-hearing]')?.dataset.hearing; if (id) openHearing(id); });
+$('results').addEventListener('click', (e) => { const i = e.target.closest('[data-copy]')?.dataset.copy; if (i !== undefined) copyQuote(Number(i)); });
+
+(async () => {
+  if (!SG.available()) return disabled('StateGov is not connected', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+  $('layout').hidden = false;
+  renderHistory();
+  const rows = await loadHearings();
+  if (rows === null) return;
+  if (SEED) { $('q').value = SEED; search(SEED); }
+  else if (rows[0]) openHearing(rows[0].hearing_id);
+})();
+</script>
+</body>
+</html>

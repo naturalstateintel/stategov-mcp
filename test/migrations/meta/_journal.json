@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1793028044328,
+      "tag": "0000_mcp_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793028044329,
+      "tag": "0001_legacy_app_tables",
+      "breakpoints": true
+    }
+  ]
+}

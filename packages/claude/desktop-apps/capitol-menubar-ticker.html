@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StateGov · Capitol</title>
+<style>
+  :root {
+    --paper: #F4EFE7; --ink: #1F1812; --muted: #6E6152; --line: #DDD3C4; --brass: #D9A23C; --warn: #A4471F;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #16110D; --ink: #EFE6D8; --muted: #A39582; --line: #2E251D; --warn: #E08A5E; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .num { font-variant-numeric: tabular-nums; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  header .mark { font-weight: 700; letter-spacing: .02em; }
+  header .mark b { color: var(--brass); }
+  .pill { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; }
+  .pill.hot { border-color: var(--brass); color: var(--brass); font-weight: 600; }
+  header .spacer { flex: 1; }
+  button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--brass); }
+  button:disabled { opacity: .45; cursor: default; }
+  .bell { border: 0; padding: 2px 4px; }
+  .bell.muted { opacity: .4; text-decoration: line-through; }
+  main { padding: 4px 12px 12px; }
+  section h2 { margin: 14px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: grid; grid-template-columns: 88px 1fr auto; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
+  li .what a { color: inherit; text-decoration: none; }
+  li .what a:hover { color: var(--brass); }
+  li .sub { color: var(--muted); }
+  li .src a { color: var(--muted); font-size: 11px; }
+  .badge { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; border: 1px solid var(--brass); color: var(--brass); border-radius: 3px; padding: 0 4px; margin-left: 6px; }
+  .absent { color: var(--warn); padding: 6px 0; }
+  .empty { color: var(--muted); padding: 6px 0; }
+  .disabled { margin: 28px 12px; padding: 16px; border: 1px dashed var(--line); border-radius: 8px; }
+  .disabled strong { display: block; margin-bottom: 4px; }
+  footer { display: flex; justify-content: space-between; padding: 8px 12px; color: var(--muted); border-top: 1px solid var(--line); font-size: 11px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">State<b>Gov</b></span>
+  <span class="pill num" id="moved" title="Moved since you last opened this view">0 moved</span>
+  <span class="pill num" id="next">No hearing</span>
+  <span class="spacer"></span>
+  <button class="bell" id="bell" title="Notifications" aria-label="Notifications"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></button>
+  <button id="refresh">Refresh</button>
+</header>
+
+<div class="disabled" id="disabled" hidden>
+  <strong id="disabled-title">StateGov is not connected</strong>
+  <span id="disabled-reason"></span>
+</div>
+
+<main id="main" hidden>
+  <section>
+    <h2 id="moved-title">Moved</h2>
+    <div id="moved-body"></div>
+  </section>
+  <section>
+    <h2>Hearings today</h2>
+    <div id="hearings-body"></div>
+  </section>
+  <section>
+    <h2>Fresh transcripts</h2>
+    <div id="transcripts-body"></div>
+  </section>
+</main>
+
+<footer>
+  <span class="num" id="status">Starting</span>
+  <span class="num" id="last-good">No good check yet</span>
+</footer>
+
+<script>
+/* ── StateGov connector adapter ───────────────────────────────────────────────
+ * Calls a StateGov MCP tool through whatever bridge the host injects. No bridge
+ * name is assumed to be real: the candidates below are unverified, and each one
+ * must be confirmed on a real Claude Desktop build before listing (see
+ * docs/claude-directory-checklist.md). A test harness can inject
+ * window.STATEGOV_BRIDGE = { callTool(name, args) }. With no bridge the app shows
+ * a disabled state and never sample data.
+ */
+const SG = (() => {
+  const SERVER = 'StateGov';
+  const CANDIDATES = [
+    ['window.STATEGOV_BRIDGE.callTool', () => window.STATEGOV_BRIDGE, (b) => b.callTool && ((n, a) => b.callTool(n, a))],
+    ['window.cowork.callMcpTool (unverified)', () => window.cowork, (b) => b.callMcpTool && ((n, a) => b.callMcpTool({ server: SERVER, tool: n, arguments: a }))],
+    ['window.claude.callTool (unverified)', () => window.claude, (b) => b.callTool && ((n, a) => b.callTool({ server: SERVER, name: n, arguments: a }))],
+  ];
+  class ToolError extends Error {
+    constructor(code, message, retryAfter) { super(message); this.code = code; this.retryAfter = retryAfter; }
+  }
+  function bridge() {
+    for (const [label, get, make] of CANDIDATES) {
+      try { const b = get(); const fn = b && make(b); if (typeof fn === 'function') return { label, fn }; } catch { /* next */ }
+    }
+    return null;
+  }
+  function textOf(raw) {
+    const part = Array.isArray(raw?.content) ? raw.content.find((c) => c?.type === 'text') : null;
+    return part ? part.text : null;
+  }
+  function parse(raw) {
+    if (raw?.isError) {
+      const text = textOf(raw) ?? '';
+      let err = null;
+      try { err = JSON.parse(text)?.error ?? null; } catch { /* plain text */ }
+      throw new ToolError(err?.code ?? 'service_unavailable', err?.message ?? (text || 'The tool refused the call.'), err?.retry_after);
+    }
+    if (raw && typeof raw === 'object' && 'result' in raw && 'provenance' in raw) return raw;
+    if (raw?.structuredContent?.result !== undefined) return raw.structuredContent;
+    const text = textOf(raw);
+    if (text === null) throw new ToolError('service_unavailable', 'The tool answered with no content.');
+    try { return JSON.parse(text); } catch { throw new ToolError('service_unavailable', text); }
+  }
+  async function call(name, args = {}) {
+    const b = bridge();
+    if (!b) throw new ToolError('no_bridge', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+    return parse(await b.fn(name, args));
+  }
+  const isAbsent = (v) => v && typeof v === 'object' && v.available === false;
+  /** Public URL links from provenance, keyed by source_id. substrate_path is never a link. */
+  function links(provenance) {
+    const map = new Map();
+    for (const p of Array.isArray(provenance) ? provenance : []) {
+      if (p?.locator?.kind === 'url' && /^https?:\/\//.test(p.locator.url)) map.set(p.source_id, p.locator.url);
+    }
+    return map;
+  }
+  return { call, isAbsent, links, ToolError, available: () => bridge() !== null };
+})();
+
+/* ── App ─────────────────────────────────────────────────────────────────── */
+const POLL_MINUTES = 5;
+const HEARING_ALERT_MINUTES = 30;
+const MAX_DRAIN_PAGES = 10;
+const MAX_BACKOFF_S = 30 * 60;
+const KEY = 'stategov.ticker.v1';
+
+const store = (() => {
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { s = {}; }
+  s.seen ??= []; s.unread ??= []; s.notifiedHearings ??= [];
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* private mode */ } };
+  return { s, save };
+})();
+
+let backoff = 0;
+let timer = null;
+let snapshot = null;
+let stopped = false;
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeUrl = (u) => (typeof u === 'string' && /^https:\/\//.test(u) ? u : null);
+const link = (u, text) => (safeUrl(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text));
+const clock = (d) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+function setStatus(text) { $('status').textContent = text; }
+
+function disabled(title, reason) {
+  $('main').hidden = true;
+  $('disabled').hidden = false;
+  $('disabled-title').textContent = title;
+  $('disabled-reason').textContent = reason;
+  $('refresh').disabled = true;
+}
+
+async function pulse(args) {
+  return SG.call('get_today_pulse', { hours_ahead: 24, ...args });
+}
+
+async function check() {
+  clearTimeout(timer);
+  if (stopped) return;
+  setStatus('Checking');
+  try {
+    const since = store.s.since ?? undefined;
+    const first = await pulse(since ? { since } : {});
+    const pages = [first];
+    let page = first;
+    while (!SG.isAbsent(page.result.recent_changes) && page.result.recent_changes?.has_more && page.result.recent_changes.next_cursor && pages.length < MAX_DRAIN_PAGES) {
+      page = await pulse({ ...(since ? { since } : {}), cursor: page.result.recent_changes.next_cursor });
+      pages.push(page);
+    }
+    const overflow = !SG.isAbsent(page.result.recent_changes) && page.result.recent_changes?.has_more === true;
+    absorb(pages, overflow);
+    store.s.since = first.result.checked_at;
+    store.s.lastGood = new Date().toISOString();
+    store.save();
+    backoff = 0;
+    schedule(POLL_MINUTES * 60);
+  } catch (err) {
+    onFailure(err);
+  }
+}
+
+function onFailure(err) {
+  const code = err?.code;
+  if (code === 'no_bridge') { stopped = true; disabled('StateGov is not connected', err.message); setStatus('Disabled'); return; }
+  if (['unauthenticated', 'credential_revoked', 'subscription_lapsed', 'scope_not_in_tier'].includes(code)) {
+    stopped = true;
+    disabled('StateGov refused this connection', `${err.message} Reconnect StateGov in Claude settings.`);
+    setStatus('Stopped');
+    return;
+  }
+  const base = Number.isFinite(err?.retryAfter) && err.retryAfter > 0 ? err.retryAfter : 60;
+  backoff = backoff === 0 ? base : Math.min(MAX_BACKOFF_S, backoff * 2);
+  schedule(backoff, `get_today_pulse: ${err?.message ?? 'failed'} Retrying in`);
+}
+
+function schedule(seconds, prefix = 'Next check') {
+  const at = new Date(Date.now() + seconds * 1000);
+  setStatus(`${prefix} ${clock(at)}`);
+  timer = setTimeout(check, seconds * 1000);
+  renderFooter();
+}
+
+function absorb(pages, overflow) {
+  const r = pages[0].result;
+  const seen = new Set(store.s.seen);
+  const fresh = [];
+  const events = [];
+  const linksByEvent = new Map();
+  for (const p of pages) {
+    const rc = p.result.recent_changes;
+    if (SG.isAbsent(rc)) continue;
+    const plinks = SG.links(p.provenance);
+    (rc.events ?? []).forEach((e, i) => {
+      if (!e?.id) return;
+      events.push(e);
+      const src = plinks.get(`change:${e.id}#${i}`);
+      if (src) linksByEvent.set(e.id, src);
+      if (!seen.has(e.id)) { seen.add(e.id); fresh.push(e); }
+    });
+  }
+  store.s.seen = [...seen].slice(-500);
+  store.s.unread = [...new Set([...store.s.unread, ...fresh.map((e) => e.id)])].slice(-500);
+  snapshot = { r, events, linksByEvent, overflow, provenance: SG.links(pages[0].provenance) };
+  for (const e of fresh) if (e.bill) notify(`${e.bill.bill_id} · ${e.event_type}`, e.bill.status ?? e.bill.title ?? '', `chg:${e.id}`);
+  render();
+}
+
+function absentBlock(v) { return `<div class="absent">Not available. ${esc(v.reason)}</div>`; }
+
+function render() {
+  if (!snapshot) return;
+  $('disabled').hidden = true;
+  $('main').hidden = false;
+  $('refresh').disabled = false;
+  const { r, events, linksByEvent, overflow, provenance } = snapshot;
+
+  // Moved
+  const rc = r.recent_changes;
+  $('moved-title').title = SG.isAbsent(rc) ? '' : (rc?.coverage_note ?? '');
+  if (SG.isAbsent(rc)) $('moved-body').innerHTML = absentBlock(rc);
+  else if (events.length === 0) $('moved-body').innerHTML = '<div class="empty">Nothing since the last check.</div>';
+  else {
+    const rows = events.map((e) => {
+      const when = e.occurred_at ? clock(new Date(e.occurred_at)) : '';
+      const subject = e.bill ? link(e.bill.app_url, e.bill.bill_id) : esc(e.committee?.name ?? 'Watch list');
+      const sub = [e.event_type, e.bill?.status, e.watch_list].filter(Boolean).map(esc).join(' · ');
+      const src = linksByEvent.get(e.id);
+      return `<li><span class="num sub">${esc(when)}</span><span class="what">${subject} <span class="sub">${sub}</span></span><span class="src">${src ? link(src, 'Source') : ''}</span></li>`;
+    }).join('');
+    $('moved-body').innerHTML = `<ul>${rows}</ul>${overflow ? '<div class="absent">More changes than one check could read. Open get_recent_changes in StateGov.</div>' : ''}`;
+  }
+
+  // Hearings
+  const up = r.upcoming_hearings;
+  let next = null;
+  if (SG.isAbsent(up)) $('hearings-body').innerHTML = absentBlock(up);
+  else if (!up?.length) $('hearings-body').innerHTML = '<div class="empty">Nothing scheduled in the next 24 hours.</div>';
+  else {
+    const now = Date.now();
+    $('hearings-body').innerHTML = `<ul>${up.map((h) => {
+      const start = h.time_posted ? new Date(h.starts_at) : null;
+      if (start && !h.cancelled && start.getTime() > now && (!next || start < next.start)) next = { start, h };
+      if (start && !h.cancelled) {
+        const mins = (start.getTime() - now) / 60000;
+        if (mins > 0 && mins <= HEARING_ALERT_MINUTES) notify(h.committee?.name ?? 'Hearing', `Starts ${clock(start)}${h.location ? ' · ' + h.location : ''}`, `hr:${h.meeting_id}`);
+      }
+      const time = start ? clock(start) : `${h.date} · time not posted`;
+      const bills = (h.bills ?? []).map((b) => link(b.app_url, b.bill_id)).join(', ');
+      return `<li><span class="num sub">${esc(time)}</span><span class="what">${link(h.app_url, h.committee?.name ?? h.description ?? 'Meeting')}${h.cancelled ? '<span class="badge">Cancelled</span>' : ''}<br><span class="sub">${esc(h.location ?? '')}${bills ? ' · ' + bills : ''}</span></span><span></span></li>`;
+    }).join('')}</ul>`;
+  }
+
+  // Fresh transcripts
+  const rh = r.recent_hearings;
+  if (SG.isAbsent(rh)) $('transcripts-body').innerHTML = absentBlock(rh);
+  else if (!rh?.length) $('transcripts-body').innerHTML = '<div class="empty">Nothing recorded recently.</div>';
+  else {
+    $('transcripts-body').innerHTML = `<ul>${rh.map((h) => {
+      const badges = [
+        h.transcript_provisional ? '<span class="badge">Provisional</span>' : '',
+        h.official === false ? '<span class="badge">Non-official</span>' : '',
+        h.transcript_ready ? '' : '<span class="badge">Not ready</span>',
+      ].join('');
+      const src = provenance.get(h.hearing_id);
+      return `<li><span class="num sub">${esc(h.date ?? '')}</span><span class="what">${link(h.app_url, h.title ?? h.hearing_id)}${badges}</span><span class="src">${src ? link(src, 'Source') : ''}</span></li>`;
+    }).join('')}</ul>`;
+  }
+
+  $('moved').textContent = `${store.s.unread.length} moved`;
+  $('moved').classList.toggle('hot', store.s.unread.length > 0);
+  $('next').textContent = next ? `Next ${Math.max(0, Math.round((next.start - Date.now()) / 60000))} min` : 'No hearing';
+  renderFooter();
+}
+
+function renderFooter() {
+  $('last-good').textContent = store.s.lastGood ? `Last good check ${clock(new Date(store.s.lastGood))}` : 'No good check yet';
+}
+
+/* Notifications: ask once; a denial is a muted bell, not an error. */
+function bellState() {
+  const p = 'Notification' in window ? Notification.permission : 'denied';
+  $('bell').classList.toggle('muted', p !== 'granted');
+  $('bell').title = p === 'granted' ? 'Notifications on' : 'Notifications off';
+}
+async function askOnce() {
+  if (!('Notification' in window) || store.s.askedNotify) return bellState();
+  store.s.askedNotify = true; store.save();
+  try { await Notification.requestPermission(); } catch { /* ignored */ }
+  bellState();
+}
+function notify(title, body, tag) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  if (tag.startsWith('hr:')) {
+    if (store.s.notifiedHearings.includes(tag)) return;
+    store.s.notifiedHearings = [...store.s.notifiedHearings, tag].slice(-200);
+    store.save();
+  }
+  try { new Notification(title, { body, tag }); } catch { /* host refused */ }
+}
+
+/* Opening the full view marks everything read. */
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && snapshot) { store.s.unread = []; store.save(); render(); }
+});
+$('refresh').addEventListener('click', () => { backoff = 0; check(); });
+$('bell').addEventListener('click', askOnce);
+
+bellState();
+if (!SG.available()) {
+  disabled('StateGov is not connected', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+  setStatus('Disabled');
+} else {
+  askOnce();
+  check();
+}
+</script>
+</body>
+</html>

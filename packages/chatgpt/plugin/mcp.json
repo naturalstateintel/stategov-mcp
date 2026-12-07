@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "stategov": {
+      "type": "streamable-http",
+      "url": "https://mcp.stategov.io/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "dcr"
+            },
+            "registrationUrl": "https://mcp.stategov.io/oauth/register"
+          }
+        }
+      }
+    }
+  }
+}

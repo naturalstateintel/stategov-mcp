@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StateGov · Session board</title>
+<style>
+  :root {
+    --paper: #F4EFE7; --ink: #1F1812; --muted: #6E6152; --line: #DDD3C4; --brass: #D9A23C; --warn: #A4471F; --card: #FBF8F3;
+    --ins: #2F6B3A; --del: #A4471F;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #16110D; --ink: #EFE6D8; --muted: #A39582; --line: #2E251D; --warn: #E08A5E; --card: #1E1812; --ins: #8CC79A; --del: #E08A5E; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .num { font-variant-numeric: tabular-nums; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .mark { font-weight: 700; margin-right: 6px; } .mark b { color: var(--brass); }
+  select, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; }
+  button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--brass); }
+  button:disabled { opacity: .45; cursor: default; }
+  label.filter { display: flex; gap: 4px; align-items: center; color: var(--muted); }
+  .spacer { flex: 1; }
+  table { width: 100%; border-collapse: collapse; }
+  th { position: sticky; top: 0; background: var(--paper); text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  td { vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td a { color: inherit; } td a:hover { color: var(--brass); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .badge { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-right: 4px; }
+  .badge.adopted { border-color: var(--brass); color: var(--brass); }
+  .absent { color: var(--warn); }
+  .diff { grid-column: 1 / -1; background: var(--card); padding: 8px 10px; border-left: 3px solid var(--brass); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
+  .diff .ins { color: var(--ins); } .diff .del { color: var(--del); text-decoration: line-through; }
+  .disabled { margin: 32px auto; max-width: 520px; padding: 16px; border: 1px dashed var(--line); border-radius: 8px; }
+  .disabled strong { display: block; margin-bottom: 4px; }
+  footer { display: flex; justify-content: space-between; padding: 8px 12px; color: var(--muted); font-size: 11px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">State<b>Gov</b></span>
+  <select id="list" aria-label="Watch list"></select>
+  <form id="add-form" style="display:flex;gap:4px">
+    <input id="add-bill" placeholder="HB1001" size="8" aria-label="Bill number">
+    <input id="add-session" placeholder="Session" size="7" aria-label="Session code">
+    <button type="submit">Add</button>
+  </form>
+  <label class="filter"><input type="checkbox" id="moved-only"> Moved this week</label>
+  <span class="spacer"></span>
+  <button id="refresh">Refresh</button>
+</header>
+
+<div class="disabled" id="disabled" hidden>
+  <strong id="disabled-title">StateGov is not connected</strong>
+  <span id="disabled-reason"></span>
+</div>
+
+<div id="board" hidden>
+  <div class="absent" id="list-absent" style="padding:6px 12px" hidden></div>
+  <table>
+    <thead><tr><th>Bill</th><th>Status</th><th>Amendments</th><th>Text</th><th>Votes</th><th id="moved-h">Moved</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<footer>
+  <span class="num" id="status">Starting</span>
+  <span class="num" id="last-good">No good refresh yet</span>
+</footer>
+
+<script>
+/* ── StateGov connector adapter ───────────────────────────────────────────────
+ * Calls a StateGov MCP tool through whatever bridge the host injects. No bridge
+ * name is assumed to be real: the candidates below are unverified, and each one
+ * must be confirmed on a real Claude Desktop build before listing (see
+ * docs/claude-directory-checklist.md). A test harness can inject
+ * window.STATEGOV_BRIDGE = { callTool(name, args) }. With no bridge the app shows
+ * a disabled state and never sample data.
+ */
+const SG = (() => {
+  const SERVER = 'StateGov';
+  const CANDIDATES = [
+    ['window.STATEGOV_BRIDGE.callTool', () => window.STATEGOV_BRIDGE, (b) => b.callTool && ((n, a) => b.callTool(n, a))],
+    ['window.cowork.callMcpTool (unverified)', () => window.cowork, (b) => b.callMcpTool && ((n, a) => b.callMcpTool({ server: SERVER, tool: n, arguments: a }))],
+    ['window.claude.callTool (unverified)', () => window.claude, (b) => b.callTool && ((n, a) => b.callTool({ server: SERVER, name: n, arguments: a }))],
+  ];
+  class ToolError extends Error {
+    constructor(code, message, retryAfter) { super(message); this.code = code; this.retryAfter = retryAfter; }
+  }
+  function bridge() {
+    for (const [label, get, make] of CANDIDATES) {
+      try { const b = get(); const fn = b && make(b); if (typeof fn === 'function') return { label, fn }; } catch { /* next */ }
+    }
+    return null;
+  }
+  function textOf(raw) {
+    const part = Array.isArray(raw?.content) ? raw.content.find((c) => c?.type === 'text') : null;
+    return part ? part.text : null;
+  }
+  function parse(raw) {
+    if (raw?.isError) {
+      const text = textOf(raw) ?? '';
+      let err = null;
+      try { err = JSON.parse(text)?.error ?? null; } catch { /* plain text */ }
+      throw new ToolError(err?.code ?? 'service_unavailable', err?.message ?? (text || 'The tool refused the call.'), err?.retry_after);
+    }
+    if (raw && typeof raw === 'object' && 'result' in raw && 'provenance' in raw) return raw;
+    if (raw?.structuredContent?.result !== undefined) return raw.structuredContent;
+    const text = textOf(raw);
+    if (text === null) throw new ToolError('service_unavailable', 'The tool answered with no content.');
+    try { return JSON.parse(text); } catch { throw new ToolError('service_unavailable', text); }
+  }
+  async function call(name, args = {}) {
+    const b = bridge();
+    if (!b) throw new ToolError('no_bridge', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+    return parse(await b.fn(name, args));
+  }
+  const isAbsent = (v) => v && typeof v === 'object' && v.available === false;
+  /** Public URL links from provenance, keyed by source_id. substrate_path is never a link. */
+  function links(provenance) {
+    const map = new Map();
+    for (const p of Array.isArray(provenance) ? provenance : []) {
+      if (p?.locator?.kind === 'url' && /^https?:\/\//.test(p.locator.url)) map.set(p.source_id, p.locator.url);
+    }
+    return map;
+  }
+  return { call, isAbsent, links, ToolError, available: () => bridge() !== null };
+})();
+
+/* ── App ─────────────────────────────────────────────────────────────────── */
+const KEY = 'stategov.board.v1';
+const MAX_PARALLEL = 2;
+const MAX_CHANGE_PAGES = 5;
+const MAX_BACKOFF_S = 30 * 60;
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeUrl = (u) => (typeof u === 'string' && /^https:\/\//.test(u) ? u : null);
+const link = (u, t) => (safeUrl(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>` : esc(t));
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+const daysAgo = (n) => new Date(Date.now() - n * 86400000).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+
+const state = (() => {
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { s = {}; }
+  s.manual ??= []; s.cache ??= {};
+  if (s.cacheDay !== today()) { s.cache = {}; s.cacheDay = today(); }
+  return s;
+})();
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* ignored */ } };
+
+let lists = [];
+let changes = null; // Map bill_id -> events, or { available:false, reason }
+let changesNote = '';
+let backoff = 0;
+
+function disabled(title, reason) {
+  $('board').hidden = true; $('disabled').hidden = false;
+  $('disabled-title').textContent = title; $('disabled-reason').textContent = reason;
+  $('refresh').disabled = true;
+}
+const status = (t) => { $('status').textContent = t; };
+const refusal = (tool, err) => ({ available: false, reason: `${tool}: ${err?.message ?? 'failed'}`, code: err?.code, retryAfter: err?.retryAfter });
+const stopCodes = ['no_bridge', 'unauthenticated', 'credential_revoked', 'subscription_lapsed'];
+
+async function call(tool, args) {
+  try { return await SG.call(tool, args); }
+  catch (err) {
+    if (stopCodes.includes(err?.code)) throw err;
+    return { result: refusal(tool, err), provenance: [] };
+  }
+}
+
+/* Two at a time, so a long list does not burst the rate limit. */
+async function pool(items, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); }
+  }));
+  return out;
+}
+
+function currentBills() {
+  const pick = lists.find((l) => l.id === state.listId);
+  const fromList = pick ? pick.bills.map((b) => ({ bill: b.bill, session_code: b.session_code, title: b.title, open_in_app: b.open_in_app })) : [];
+  const seen = new Set(fromList.map((b) => `${b.bill}|${b.session_code ?? ''}`));
+  return [...fromList, ...state.manual.filter((b) => !seen.has(`${b.bill}|${b.session_code ?? ''}`))];
+}
+
+async function loadLists() {
+  const { result } = await call('list_watch_lists', {});
+  if (SG.isAbsent(result)) {
+    $('list-absent').hidden = false;
+    $('list-absent').textContent = `Watch lists not available. ${result.reason}`;
+    $('list').innerHTML = '<option value="">Bills added by hand</option>';
+    lists = [];
+    return;
+  }
+  $('list-absent').hidden = true;
+  lists = Array.isArray(result?.lists) ? result.lists : [];
+  if (!lists.find((l) => l.id === state.listId)) state.listId = lists[0]?.id ?? '';
+  $('list').innerHTML = lists.length
+    ? lists.map((l) => `<option value="${esc(l.id)}"${l.id === state.listId ? ' selected' : ''}>${esc(l.name)} (${l.bills.length})</option>`).join('')
+    : `<option value="">${esc(result?.note ?? 'No watch lists')}</option>`;
+}
+
+async function loadChanges() {
+  const since = daysAgo(7);
+  const map = new Map();
+  let cursor; let pages = 0; let more = false;
+  do {
+    const { result } = await call('get_recent_changes', { since, limit: 100, ...(cursor ? { cursor } : {}) });
+    if (SG.isAbsent(result) || result?.connected === false) { changes = { available: false, reason: result.reason ?? result.summary ?? 'The change feed did not answer.' }; return; }
+    for (const e of result.events ?? []) {
+      const id = e.bill?.bill_id; if (!id) continue;
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(e);
+    }
+    more = result.has_more === true && !!result.next_cursor;
+    cursor = result.next_cursor; pages++;
+  } while (more && pages < MAX_CHANGE_PAGES);
+  changes = map;
+  changesNote = more ? 'More changes than five pages; open StateGov for the rest.' : '';
+}
+
+async function loadBill(b, force = false) {
+  const key = `${b.bill}|${b.session_code ?? ''}`;
+  if (!force && state.cache[key]) return state.cache[key];
+  const args = { bill_id: b.bill, ...(b.session_code ? { session_code: b.session_code } : {}) };
+  const [bill, votes] = [await call('get_bill', args), await call('get_bill_votes', args)];
+  const entry = { bill: bill.result, votes: votes.result, links: [...SG.links(bill.provenance).values()] };
+  if (!SG.isAbsent(bill.result) && !SG.isAbsent(votes.result)) { state.cache[key] = entry; save(); }
+  return entry;
+}
+
+function cellAbsent(v) { return `<span class="absent">Not available. ${esc(v.reason)}</span>`; }
+
+function row(b, data, idx) {
+  const bill = data.bill; const votes = data.votes;
+  const ev = changes instanceof Map ? (changes.get(b.bill) ?? []) : null;
+  const billCell = `<strong class="num">${link(b.open_in_app, b.bill)}</strong>${b.session_code ? ` <span class="sub num">${esc(b.session_code)}</span>` : ''}<div class="sub">${esc(b.title ?? bill?.title ?? '')}</div>${data.links[0] ? `<div class="sub">${link(data.links[0], 'Source')}</div>` : ''}`;
+  if (SG.isAbsent(bill)) {
+    return `<tr><td>${billCell}</td><td colspan="4">${cellAbsent(bill)}</td><td>${movedCell(ev)}</td></tr>`;
+  }
+  const actions = Array.isArray(bill.actions) ? [...bill.actions].sort((x, y) => String(y.action_date).localeCompare(String(x.action_date))) : [];
+  const last = actions[0];
+  const statusCell = `${esc([bill.status, bill.disposition].filter(Boolean).join(' · ') || 'No status given')}${last ? `<div class="sub num">${esc(last.action_date)} · ${esc(last.action_description)}</div>` : ''}`;
+  const amends = Array.isArray(bill.amendments) ? bill.amendments : [];
+  const amendCell = amends.length
+    ? amends.map((a) => `<div><span class="badge ${a.status === 'adopted' ? 'adopted' : ''}">${esc(a.status)}</span>${link(a.pdf_url, a.amendment_number)} <span class="sub num">${esc(a.filed_date ?? '')}</span></div>`).join('')
+    : '<span class="sub">None filed</span>';
+  const versions = (Array.isArray(bill.versions) ? bill.versions : []).filter((v) => v.has_text && v.doc_id).sort((x, y) => String(x.filed_date).localeCompare(String(y.filed_date)));
+  const allVersions = Array.isArray(bill.versions) ? bill.versions : [];
+  const latest = allVersions.length ? [...allVersions].sort((x, y) => String(y.filed_date).localeCompare(String(x.filed_date)))[0] : null;
+  const textCell = latest
+    ? `${link(latest.pdf_url, latest.version_label)} <span class="sub num">${esc(latest.filed_date ?? '')}</span>${versions.length >= 2 ? `<div><button data-diff="${idx}">Compare</button></div>` : ''}`
+    : '<span class="sub">No text versions held yet</span>';
+  let voteCell;
+  if (SG.isAbsent(votes)) voteCell = cellAbsent(votes);
+  else {
+    const vs = Array.isArray(votes?.votes) ? [...votes.votes].sort((x, y) => String(y.vote_date).localeCompare(String(x.vote_date))) : [];
+    const v = vs[0];
+    voteCell = v
+      ? `${link(v.source_url, `${v.chamber} ${v.vote_date ?? ''}`)}<div class="num">${v.yeas}–${v.nays}<span class="sub"> · P ${v.present} · NV ${v.non_voting} · E ${v.excused}</span></div>${vs.length > 1 ? `<div class="sub">${vs.length} roll calls</div>` : ''}`
+      : '<span class="sub">No roll call recorded</span>';
+  }
+  return `<tr data-row="${idx}"><td>${billCell}</td><td>${statusCell}</td><td>${amendCell}</td><td>${textCell}</td><td>${voteCell}</td><td>${movedCell(ev)}</td></tr>`;
+}
+
+function movedCell(ev) {
+  if (changes && !(changes instanceof Map)) return cellAbsent(changes);
+  if (!ev) return '';
+  if (!ev.length) return '<span class="sub">No alert this week</span>';
+  return ev.slice(0, 4).map((e) => `<div><span class="num sub">${esc(String(e.occurred_at ?? '').slice(0, 10))}</span> ${esc(e.event_type)}</div>`).join('') + (ev.length > 4 ? `<div class="sub">${ev.length - 4} more</div>` : '');
+}
+
+let rendered = [];
+function render(bills, data) {
+  rendered = bills.map((b, i) => ({ b, d: data[i] }));
+  const order = rendered.map((r, i) => ({ ...r, i })).sort((x, y) => String(y.d.bill?.last_action_date ?? '').localeCompare(String(x.d.bill?.last_action_date ?? '')));
+  const onlyMoved = $('moved-only').checked && changes instanceof Map;
+  const shown = order.filter((r) => !onlyMoved || (changes.get(r.b.bill) ?? []).length > 0);
+  $('rows').innerHTML = shown.length ? shown.map((r) => row(r.b, r.d, r.i)).join('') : `<tr><td colspan="6" class="sub">${bills.length ? 'Nothing moved this week.' : 'No bills on this list. Add one by number.'}</td></tr>`;
+  $('moved-h').title = 'Alerts can miss or mis-time a change. Verify anything decision-critical against the cited source.' + (changesNote ? ` ${changesNote}` : '');
+}
+
+async function compare(idx) {
+  const { b, d } = rendered[idx];
+  const versions = d.bill.versions.filter((v) => v.has_text && v.doc_id).sort((x, y) => String(x.filed_date).localeCompare(String(y.filed_date)));
+  const [older, newer] = [versions[versions.length - 2], versions[versions.length - 1]];
+  const tr = document.querySelector(`tr[data-row="${idx}"]`);
+  const host = document.createElement('tr');
+  host.innerHTML = '<td colspan="6"><div class="diff">Comparing</div></td>';
+  tr.after(host);
+  const args = { bill_id: b.bill, ...(b.session_code ? { session_code: b.session_code } : {}) };
+  let { result } = await call('get_bill_version_diff', { ...args, from_doc: older.doc_id, to_doc: newer.doc_id });
+  if (result?.pair_order_warning) ({ result } = await call('get_bill_version_diff', { ...args, from_doc: newer.doc_id, to_doc: older.doc_id }));
+  const box = host.querySelector('.diff');
+  if (SG.isAbsent(result)) { box.innerHTML = `<span class="absent">Not available. ${esc(result.reason)}</span>`; return; }
+  const s = result.summary ?? {};
+  const head = `${esc(older.version_label)} to ${esc(newer.version_label)}: ${s.added ?? '?'} added, ${s.removed ?? '?'} removed, ${s.changed ?? '?'} changed lines\n\n`;
+  const body = (result.segments ?? []).filter((g) => g.op !== 'equal').map((g) => [
+    ...(g.old_lines ?? []).map((l) => `<span class="del">- ${esc(l)}</span>`),
+    ...(g.new_lines ?? []).map((l) => `<span class="ins">+ ${esc(l)}</span>`),
+  ].join('\n')).join('\n···\n');
+  box.innerHTML = head + (body || '<span class="sub">The redline returned no changed lines.</span>');
+}
+
+async function refresh(force = false) {
+  status('Refreshing');
+  try {
+    await loadLists();
+    await loadChanges();
+    const bills = currentBills();
+    const data = await pool(bills, (b) => loadBill(b, force));
+    render(bills, data);
+    const limited = data.find((d) => d.bill?.code === 'rate_limited' || d.votes?.code === 'rate_limited');
+    if (limited) {
+      const base = limited.bill?.retryAfter ?? limited.votes?.retryAfter ?? 60;
+      backoff = backoff === 0 ? base : Math.min(MAX_BACKOFF_S, backoff * 2);
+      status(`Rate limited. Retrying in ${backoff}s`);
+      setTimeout(() => refresh(false), backoff * 1000);
+      return;
+    }
+    backoff = 0;
+    state.lastGood = new Date().toISOString(); save();
+    $('last-good').textContent = `Last good refresh ${new Date(state.lastGood).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    status(`${bills.length} bills`);
+  } catch (err) {
+    if (err?.code === 'no_bridge') return disabled('StateGov is not connected', err.message);
+    disabled('StateGov refused this connection', `${err?.message ?? 'failed'} Reconnect StateGov in Claude settings.`);
+  }
+}
+
+$('list').addEventListener('change', () => { state.listId = $('list').value; save(); refresh(false); });
+$('moved-only').addEventListener('change', () => render(rendered.map((r) => r.b), rendered.map((r) => r.d)));
+$('refresh').addEventListener('click', () => refresh(true));
+$('rows').addEventListener('click', (e) => { const i = e.target.closest('[data-diff]')?.dataset.diff; if (i !== undefined) { e.target.disabled = true; compare(Number(i)); } });
+$('add-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const bill = $('add-bill').value.trim().toUpperCase().replace(/\s+/g, '');
+  if (!/^[A-Z]{1,4}\d{1,5}$/.test(bill)) return;
+  const session_code = $('add-session').value.trim() || null;
+  state.manual = [...state.manual.filter((b) => !(b.bill === bill && b.session_code === session_code)), { bill, session_code, title: null, open_in_app: null }];
+  save(); $('add-bill').value = ''; refresh(false);
+});
+
+if (!SG.available()) disabled('StateGov is not connected', 'StateGov tools are not reachable from this window. Open it as an installed app in Claude Desktop with the StateGov connector on.');
+else { $('board').hidden = false; refresh(false); }
+</script>
+</body>
+</html>

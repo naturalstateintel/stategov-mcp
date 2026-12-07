@@ -1,0 +1,33 @@
+{
+  "name": "stategov-mcp",
+  "private": true,
+  "type": "module",
+  "description": "StateGov open-source Model Context Protocol (MCP) server for state legislative intelligence (Streamable HTTP).",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "issue-key": "tsx scripts/issue-key.ts",
+    "build": "esbuild src/mcp/stateleg-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/mcp/stateleg-mcp.js",
+    "start": "node dist/mcp/stateleg-mcp.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "drizzle-orm": "0.45.2",
+    "pg": "8.21.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.1",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.20.0",
+    "esbuild": "0.27.7",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  },
+  "packageManager": "pnpm@11.0.9",
+  "license": "AGPL-3.0-only"
+}

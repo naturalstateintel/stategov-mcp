@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: stategov
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stategov}
+      POSTGRES_DB: stategov_mcp
+    volumes:
+      - mcp_pgdata:/var/lib/postgresql/data
+      - ./test/migrations/0000_mcp_tables.sql:/docker-entrypoint-initdb.d/0000_mcp_tables.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stategov -d stategov_mcp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mcp:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${STATELEG_MCP_PORT:-8765}:8765"
+    environment:
+      STATELEG_MCP_PORT: "8765"
+      MCP_ENTITLEMENTS_MODE: "${MCP_ENTITLEMENTS_MODE:-legacy}"
+      MCP_SELF_HOSTED_UNLIMITED: "${MCP_SELF_HOSTED_UNLIMITED:-1}"
+      MCP_PUBLIC_ORIGIN: "${MCP_PUBLIC_ORIGIN:-http://localhost:8765}"
+      DATABASE_URL: "postgresql://stategov:${POSTGRES_PASSWORD:-stategov}@postgres:5432/stategov_mcp"
+      STATELEG_API_BASE: "${STATELEG_API_BASE:-http://host.docker.internal:8000}"
+      STATELEG_MEDIA_API_BASE: "${STATELEG_MEDIA_API_BASE:-http://host.docker.internal:8001}"
+
+volumes:
+  mcp_pgdata:

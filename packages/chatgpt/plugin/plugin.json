@@ -1,0 +1,47 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stategov",
+  "version": "0.1.0",
+  "description": "Arkansas legislative intelligence from StateGov: bills, roll-call votes, amendment redlines, committee hearings and agendas, verbatim hearing transcripts, local government records and campaign finance. Every result cites its source and links into StateGov at app.stategov.io. Absence is reported with a reason, never as zero. Transcript lines carry no speaker name.",
+  "author": {
+    "name": "StateGov",
+    "email": "ops@naturalstateintel.com",
+    "url": "https://stategov.io"
+  },
+  "homepage": "https://stategov.io",
+  "keywords": [
+    "arkansas",
+    "legislature",
+    "bills",
+    "committee hearings",
+    "transcripts",
+    "government affairs",
+    "lobbying",
+    "public policy"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "StateGov",
+        "shortDescription": "Arkansas legislature, cited",
+        "longDescription": "StateGov connects ChatGPT to the Arkansas legislature as it happens. Ask about a bill and get its sponsors, full action history, amendments with their status, and roll-call votes. Ask what an amendment changed and get the line-by-line redline between two published versions. See which committees meet next and what is on each agenda. Search verbatim, timestamped hearing transcripts and jump to the moment in the hearing video on app.stategov.io. Signed-in members also get their own StateGov watch lists, their firm's change feed, and a one-call daily pulse. Every result carries a citation to its source record. When StateGov does not have something, it says so and gives the reason. Transcript lines do not name the speaker.",
+        "developerName": "StateGov",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://stategov.io",
+        "supportURL": "https://stategov.io/support/",
+        "privacyPolicyURL": "https://stategov.io/privacy/",
+        "termsOfServiceURL": "https://stategov.io/terms/",
+        "defaultPrompt": [
+          "What's happening at the Arkansas Capitol today?",
+          "What did the latest amendment to HB1001 change?",
+          "Find where 'dispensing fee' came up in committee hearings."
+        ],
+        "brandColor": "#D9A23C",
+        "brandColorDark": "#D9A23C",
+        "logo": "./assets/logo.svg",
+        "composerIcon": "./assets/composer-icon.svg"
+      }
+    }
+  }
+}
