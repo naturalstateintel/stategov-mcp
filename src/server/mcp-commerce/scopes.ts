@@ -83,6 +83,15 @@ export const MCP_SCOPES = Object.freeze([
    * Firm-private by construction, so it is never part of a free grant.
    */
   'firm',
+  /**
+   * StateGov Clips from chat (server 3.7.0, W106C): find a hearing moment, cut it
+   * with the Studio's creative controls, render it and hand back a short-lived
+   * signed MP4 link. Acts in clip-api as the person whose credential calls, for a
+   * firm member or a solo Pro person on their own account. Split out of `firm`
+   * because a solo Pro person has no firm, and `firm` also carries the whip.
+   * Never part of a free grant: clip-api also checks the person's own Clips grant.
+   */
+  'clips',
 ] as const)
 
 export type McpScope = (typeof MCP_SCOPES)[number]

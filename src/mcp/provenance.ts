@@ -110,6 +110,13 @@ export const MCP_SOURCE_TYPES = Object.freeze([
    * outcome and roll call when the minutes record one.
    */
   'local_item',
+  /**
+   * One of the caller's OWN settings, read where StateGov stores it (server
+   * 3.7.0): their alert policy, one watch list's alert setting, or their
+   * after-meeting clip digest. Not a public record, and never another person's:
+   * the path is a record reference for the person it belongs to.
+   */
+  'account_setting',
 ] as const)
 
 export type McpSourceType = (typeof MCP_SOURCE_TYPES)[number]

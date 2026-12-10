@@ -47,6 +47,27 @@ export interface BillListResponse {
 }
 
 /**
+ * A non-2xx answer from platform-api. The message is the historical
+ * `stateleg <path> → <status>: <body>` sentence; `status` lets a caller tell an
+ * explicit 404 from an outage without parsing it.
+ */
+export class StatelegHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly path: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'StatelegHttpError'
+  }
+}
+
+/** The error `get` throws for `status` on `path`, body cut the same way. */
+function httpError(path: string, status: number, body: string, statusText = ''): StatelegHttpError {
+  return new StatelegHttpError(status, path, `stateleg ${path} → ${status}: ${body.slice(0, 200) || statusText}`)
+}
+
+/**
  * Every public platform-api read is a GET through here, so it goes through the
  * shared read cache (`read-cache.ts`): overlapping identical reads share one
  * request and a repeat inside the public TTL is answered from memory. Keyed on
@@ -62,9 +83,7 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     })
     if (!res.ok) {
       const body = await res.text().catch(() => '')
-      throw new Error(
-        `stateleg ${path} → ${res.status}: ${body.slice(0, 200) || res.statusText}`,
-      )
+      throw httpError(path, res.status, body, res.statusText)
     }
     return res
   }, signal)
@@ -154,13 +173,201 @@ function measureQs(sessionCode?: string, jurisdiction?: string): string {
   return s ? `?${s}` : ''
 }
 
+/* ── Bill references ────────────────────────────────────────────────────────
+ *
+ * Every `/api/bills/{bill_id}...` read takes the id from a caller, so the id is
+ * checked before it becomes a path segment. Only a measure number ("HB1001",
+ * "SB 12", "H.1") or a bill UUID passes. Everything else is refused here with
+ * no request made: `.` and `..` would be normalized by the URL parser into a
+ * different route, and a literal like `hidden` names a sibling route
+ * (`GET /api/bills/hidden`) rather than a bill.
+ */
+
+const MEASURE_REF_RE = /^[A-Za-z]{1,4}[\s.\-]?\d{1,6}$/
+const UUID_REF_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export const INVALID_BILL_REF_MESSAGE = 'bill_id must be a measure number like HB1001 or a bill UUID.'
+
+/** True for a measure number or a bill UUID, the only ids a bill route takes. */
+export function isBillRef(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const v = raw.trim()
+  return MEASURE_REF_RE.test(v) || UUID_REF_RE.test(v)
+}
+
+/** The trimmed bill id, or a thrown refusal before any request is made. */
+export function assertBillRef(raw: unknown): string {
+  if (!isBillRef(raw)) throw new Error(INVALID_BILL_REF_MESSAGE)
+  return raw.trim()
+}
+
+/** `/api/bills/{id}{suffix}?session_code=&jurisdiction=` for a checked id. */
+export function billPath(billId: string, suffix: '' | '/votes' | '/code-context', sessionCode?: string, jurisdiction?: string): string {
+  return `/api/bills/${encodeURIComponent(assertBillRef(billId))}${suffix}${measureQs(sessionCode, jurisdiction)}`
+}
+
+/** `/api/bills/{id}/diff?from_doc=&to_doc=&session_code=&jurisdiction=` for a checked id. */
+export function billDiffPath(billId: string, fromDoc: number, toDoc: number, sessionCode?: string, jurisdiction?: string): string {
+  const qs = new URLSearchParams({
+    from_doc: String(fromDoc),
+    to_doc: String(toDoc),
+  })
+  if (sessionCode) qs.set('session_code', sessionCode)
+  if (jurisdiction) qs.set('jurisdiction', jurisdiction)
+  return `/api/bills/${encodeURIComponent(assertBillRef(billId))}/diff?${qs.toString()}`
+}
+
+/**
+ * Exactly what platform-api answers for a bill it cannot find on `path`
+ * (FastAPI `HTTPException(404, f"Bill {bill_id} not found")`), thrown the way
+ * `get` throws it. A hidden bill is refused with this, so its answer cannot be
+ * told apart from an unknown bill's.
+ */
+export function billNotFoundError(path: string, billId: string): StatelegHttpError {
+  return httpError(path, 404, JSON.stringify({ detail: `Bill ${billId.trim()} not found` }))
+}
+
+/** True when `err` is platform-api's explicit 404. */
+export function isNotFoundError(err: unknown): boolean {
+  return err instanceof StatelegHttpError && err.status === 404
+}
+
 export function getBill(
   billId: string,
   sessionCode?: string,
   signal?: AbortSignal,
   jurisdiction?: string,
 ): Promise<BillDetail> {
-  return get(`/api/bills/${encodeURIComponent(billId)}${measureQs(sessionCode, jurisdiction)}`, signal)
+  // Async so a refused id is a rejection, like every other failure here.
+  return Promise.resolve().then(() => get<BillDetail>(billPath(billId, '', sessionCode, jurisdiction), signal))
+}
+
+/* ── Operator-hidden bills (stateleg-v2 W106E) ─────────────────────────────
+ *
+ * An operator can hide a bill (`hide_bill`, e.g. a clerk's "SB1 TEST BILL FOR
+ * ENGROSSING"). platform-api leaves hidden bills out of every list and serves
+ * `GET /api/bills/hidden` (`{refs: ["2027R:SB1"]}`) for clients that build
+ * their own lists. This server checks the same list on top, so a bill never
+ * reaches an AI answer while hidden, even from a platform deploy that predates
+ * the filter or a cached copy. The list is read through the public read cache;
+ * when it cannot be read, the row flags and the test-bill title still apply.
+ */
+
+export interface HiddenBillsResponse {
+  refs: Array<string>
+}
+
+/**
+ * A measure number in one canonical form: upper case, no spaces, dots or
+ * dashes, no leading zeros on the number. "sb 01", "S.B.-1" and "SB1" all
+ * become "SB1", so a hidden ref matches however either side spelled it.
+ */
+export function normalizeMeasureRef(billId: string | null | undefined): string {
+  const compact = (billId ?? '').replace(/[\s.\-]+/g, '').toUpperCase()
+  const m = /^([A-Z]+)0*(\d+)$/.exec(compact)
+  return m ? `${m[1]}${m[2]}` : compact
+}
+
+/** "2027R:SB1" for session "2027r" and bill "SB 01": the form the hidden list is matched in. */
+export function billRefKey(sessionCode: string | null | undefined, billId: string | null | undefined): string {
+  return `${(sessionCode ?? '').trim().toUpperCase()}:${normalizeMeasureRef(billId)}`
+}
+
+/** A clerk's engrossing test bill. Narrow on purpose: no real Arkansas bill is titled this way. */
+const TEST_BILL_TITLE = /^\s*TEST BILL\b|\bTEST BILL FOR ENGROSSING\b/i
+
+/** A two-letter state prefix on a ref: "AR:2027R:SB1". */
+const JURISDICTION_PREFIX_RE = /^[A-Za-z]{2}$/
+
+/**
+ * One hidden-list entry in the form `billIsHidden` matches: "SESSION:MEASURE"
+ * (with any `bill:` and state prefix dropped), or an upper-case bill UUID.
+ * Null for an entry that is neither.
+ */
+export function normalizeHiddenRef(raw: string): string | null {
+  const r = raw.trim().replace(/^bill:/i, '')
+  if (!r) return null
+  if (UUID_REF_RE.test(r)) return r.toUpperCase()
+  let parts = r.split(':').map((p) => p.trim())
+  if (parts.length === 3 && JURISDICTION_PREFIX_RE.test(parts[0])) parts = parts.slice(1)
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
+  return billRefKey(parts[0], parts[1])
+}
+
+/**
+ * The last hidden list read successfully. An outage of the list (5xx, network,
+ * timeout, a malformed body) keeps serving it, so a bill an operator hid does
+ * not come back into answers just because one read failed.
+ */
+let lastKnownHiddenRefs: ReadonlySet<string> | null = null
+
+/** Test seam: forget the last-known-good hidden list. */
+export function resetHiddenBillRefsForTesting(): void {
+  lastKnownHiddenRefs = null
+}
+
+/**
+ * The operator-hidden bill refs, normalized.
+ *
+ * An explicit 404 means the platform deploy predates the list (W106E), so
+ * nothing is hidden beyond what the platform itself filters. Any other failure
+ * answers with the last list read successfully; with none read yet in this
+ * process it answers empty, and the platform's own filter, the row flags and
+ * the test-bill title still apply.
+ */
+export async function hiddenBillRefs(signal?: AbortSignal): Promise<ReadonlySet<string>> {
+  try {
+    const res = await get<HiddenBillsResponse>('/api/bills/hidden', signal)
+    if (!Array.isArray(res?.refs)) throw new Error('stateleg /api/bills/hidden → malformed body')
+    const refs = new Set<string>()
+    for (const r of res.refs) {
+      if (typeof r !== 'string') continue
+      const key = normalizeHiddenRef(r)
+      if (key) refs.add(key)
+    }
+    lastKnownHiddenRefs = refs
+    return refs
+  } catch (err) {
+    if (signal?.aborted) throw err
+    if (isNotFoundError(err)) {
+      lastKnownHiddenRefs = new Set()
+      return lastKnownHiddenRefs
+    }
+    console.warn(
+      `[stateleg-api] hidden bill list unreadable; serving ${lastKnownHiddenRefs ? 'the last-known list' : 'an empty list'}:`,
+      err instanceof Error ? err.message : String(err),
+    )
+    return lastKnownHiddenRefs ?? new Set()
+  }
+}
+
+/**
+ * True while a bill must not be shown: a hidden flag on the row itself, its id
+ * or ref on the operator-hidden list, or a clerk's test-bill title.
+ */
+export function billIsHidden(
+  bill: {
+    id?: string | null
+    bill_id?: string | null
+    session_code?: string | null
+    title?: string | null
+    hidden?: unknown
+    is_hidden?: unknown
+    session?: { code?: string | null } | null
+  },
+  hiddenRefs: ReadonlySet<string>,
+): boolean {
+  if (bill.hidden === true || bill.is_hidden === true) return true
+  if (typeof bill.title === 'string' && TEST_BILL_TITLE.test(bill.title)) return true
+  if (typeof bill.id === 'string' && bill.id.trim() && hiddenRefs.has(bill.id.trim().toUpperCase())) return true
+  const session = str(bill.session_code) || str(bill.session?.code) || null
+  const measure = str(bill.bill_id)
+  return Boolean(session && measure && hiddenRefs.has(billRefKey(session, measure)))
+}
+
+/** A trimmed string, or '' for anything else (rows are untrusted JSON). */
+function str(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
 }
 
 /**
@@ -353,9 +560,11 @@ export function getBillVersionText(
   signal?: AbortSignal,
   jurisdiction?: string,
 ): Promise<BillVersionText> {
-  return get(
-    `/api/bills/${encodeURIComponent(billId)}/versions/${encodeURIComponent(String(docId))}/text${measureQs(sessionCode, jurisdiction)}`,
-    signal,
+  return Promise.resolve().then(() =>
+    get<BillVersionText>(
+      `/api/bills/${encodeURIComponent(assertBillRef(billId))}/versions/${encodeURIComponent(String(docId))}/text${measureQs(sessionCode, jurisdiction)}`,
+      signal,
+    ),
   )
 }
 
@@ -430,10 +639,7 @@ export function getBillCodeContext(
   signal?: AbortSignal,
   jurisdiction?: string,
 ): Promise<BillCodeContext> {
-  return get(
-    `/api/bills/${encodeURIComponent(billId)}/code-context${measureQs(sessionCode, jurisdiction)}`,
-    signal,
-  )
+  return Promise.resolve().then(() => get<BillCodeContext>(billPath(billId, '/code-context', sessionCode, jurisdiction), signal))
 }
 
 /**
@@ -453,13 +659,7 @@ export function getBillDiff(
   signal?: AbortSignal,
   jurisdiction?: string,
 ): Promise<BillDiff | null> {
-  const qs = new URLSearchParams({
-    from_doc: String(fromDoc),
-    to_doc: String(toDoc),
-  })
-  if (sessionCode) qs.set('session_code', sessionCode)
-  if (jurisdiction) qs.set('jurisdiction', jurisdiction)
-  return get(`/api/bills/${encodeURIComponent(billId)}/diff?${qs.toString()}`, signal)
+  return Promise.resolve().then(() => get<BillDiff | null>(billDiffPath(billId, fromDoc, toDoc, sessionCode, jurisdiction), signal))
 }
 
 export interface Committee {
@@ -747,7 +947,7 @@ export function getBillVotes(
   signal?: AbortSignal,
   jurisdiction?: string,
 ): Promise<BillVotes> {
-  return get(`/api/bills/${encodeURIComponent(billId)}/votes${measureQs(sessionCode, jurisdiction)}`, signal)
+  return Promise.resolve().then(() => get<BillVotes>(billPath(billId, '/votes', sessionCode, jurisdiction), signal))
 }
 
 export interface LegislatorVoteRow {

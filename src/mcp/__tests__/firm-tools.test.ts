@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { TOOL_DEFS, registerStatelegTools, type StatelegToolContext } from '../stateleg-tools'
 import { NO_FIRM_MESSAGE, WRITE_NEEDS_PERSON_MESSAGE, resolveCommittee, resolveRosterMember, resolveTeammate } from '../firm-tools'
+import { NO_CLIP_IDENTITY_MESSAGE } from '../clip-tools'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 
 type Handler = (
@@ -147,7 +148,8 @@ describe('firm identity', () => {
     for (const name of ['whip_list_counts', 'clip_search_moments']) {
       const res = await call(NO_ORG, name, name === 'clip_search_moments' ? { query: 'water' } : {})
       expect(res.isError).toBe(true)
-      expect(res.content[0].text).toContain(NO_FIRM_MESSAGE)
+      // A clip needs a person or a firm (solo Pro clips on their own account); the whip needs a firm.
+      expect(res.content[0].text).toContain(name === 'clip_search_moments' ? NO_CLIP_IDENTITY_MESSAGE : NO_FIRM_MESSAGE)
     }
     expect(seen).toEqual([])
   })
@@ -181,7 +183,12 @@ describe('firm identity', () => {
     const writes = TOOL_DEFS.filter((d) => d.writes).map((d) => d.name).sort()
     expect(writes).toEqual([
       'add_to_watch_list',
+      'alerts_settings_update',
       'clip_create',
+      'clip_delete',
+      'clip_moment_verdict',
+      'clip_moments_settings',
+      'clip_publish',
       'create_watch_list',
       'follow_committee',
       'remove_from_watch_list',
@@ -192,7 +199,7 @@ describe('firm identity', () => {
     ])
     for (const name of writes) {
       expect(tools[name].annotations.readOnlyHint).toBe(false)
-      expect(TOOL_DEFS.find((d) => d.name === name)!.description).toMatch(/^THIS (CHANGES|CREATES)/)
+      expect(TOOL_DEFS.find((d) => d.name === name)!.description).toMatch(/^THIS (CHANGES|CREATES|DELETES|RECORDS)/)
     }
     expect(tools.whip_list_counts.annotations.readOnlyHint).toBe(true)
     expect(tools.square_search.annotations.readOnlyHint).toBe(true)
@@ -274,17 +281,25 @@ describe('the whip', () => {
     expect(() => resolveRosterMember(roster as any, 'Nobody Here')).toThrow(/No legislator/)
   })
 
-  it('a whip-api refusal surfaces as a sentence, not a crash', async () => {
+  it('a whip-api 403 feature_not_entitled surfaces a crisp plan message', async () => {
+    route('GET', /^https:\/\/whip\.test\/v1\/trackers$/, () => ({ status: 403, json: { ok: false, error: 'feature_not_entitled' } }))
+    const res = await call(FIRM_ONLY, 'whip_list_counts')
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('Whip counts are not enabled on this StateGov plan yet.')
+    expect(res.content[0].text).not.toContain('feature_not_entitled')
+  })
+
+  it('a whip-api 403 not_available keeps the firm-access message', async () => {
     route('GET', /^https:\/\/whip\.test\/v1\/trackers$/, () => ({ status: 403, json: { ok: false, error: 'not_available' } }))
     const res = await call(FIRM_ONLY, 'whip_list_counts')
     expect(res.isError).toBe(true)
-    expect(res.content[0].text).toContain('The Whip says this person or firm cannot do that')
+    expect(res.content[0].text).toContain('member of this firm')
   })
 
   it('an unset service secret says the app is not connected', async () => {
     vi.stubEnv('WHIP_SERVICE_TOKEN', '')
     const res = await call(PERSON, 'whip_list_counts')
-    expect(res.content[0].text).toContain('The Whip is not connected')
+    expect(res.content[0].text).toContain('StateGov Count is not connected')
     expect(seen).toEqual([])
   })
 })
@@ -465,6 +480,234 @@ describe('the clip', () => {
     const res = await call(PERSON, 'clip_create', { ...clipArgs, ...reviewArgs, speaker_legislator_id: LEG_A, confirm_speaker: true })
     expect(res.content[0].text).toContain('You already have 3 clips being made')
   })
+
+  it('forwards Pro Clip Studio options (16x9, broadcast, captions:false, sg1-slate, branding) and returns studio metadata', async () => {
+    route('POST', /^https:\/\/clip\.test\/v1\/confirmations$/, () => ({ json: { ok: true } }))
+    route('POST', /^https:\/\/clip\.test\/v1\/renders$/, (req) => ({
+      status: 202,
+      json: {
+        ...render(req.body.title),
+        layout: '16x9',
+        style: 'broadcast',
+        captions: false,
+        theme: 'sg1-slate',
+        branding: false,
+        fileUrl: 'https://clip.test/media/renders/666.mp4',
+        publicUrl: 'https://app.stategov.io/c/pub123',
+      },
+    }))
+    const res = body(
+      await call(PERSON, 'clip_create', {
+        ...clipArgs,
+        ...reviewArgs,
+        speaker_legislator_id: LEG_A,
+        confirm_speaker: true,
+        layout: '16x9',
+        style: 'broadcast',
+        captions: false,
+        theme: 'sg1-slate',
+        branding: false,
+        room_video: false,
+      }),
+    )
+    expect(seen[1].body).toEqual({
+      hearingId: HEARING,
+      startMs: 1000,
+      endMs: 3000,
+      legislatorId: LEG_A,
+      reviewToken,
+      layout: '16x9',
+      style: 'broadcast',
+      captionStyle: 'l3',
+      captions: false,
+      roomVideo: true,
+      title: '[TEST] clip',
+      theme: 'sg1-slate',
+      branding: false,
+      via: 'mcp',
+    })
+    expect(res.result.clip).toMatchObject({
+      layout: '16x9',
+      style: 'broadcast',
+      captions: false,
+      room_video: true,
+      theme: 'sg1-slate',
+      branding: false,
+      public_url: 'https://app.stategov.io/c/pub123',
+      open_in: 'StateGov, under Watch -> Your clips',
+    })
+    // A just-queued clip has no download link yet, and the bearer-only fileUrl never leaks.
+    expect(res.result.clip.download_url).toBeNull()
+    expect(JSON.stringify(res.result)).not.toContain('/media/renders/666.mp4')
+  })
+
+  it('resolves 1x1 to editorial before computing room_video:false even when broadcast is passed', async () => {
+    route('POST', /^https:\/\/clip\.test\/v1\/confirmations$/, () => ({ json: { ok: true } }))
+    route('POST', /^https:\/\/clip\.test\/v1\/renders$/, (req) => ({
+      status: 202,
+      json: { ...render(req.body.title), layout: '1x1', style: 'editorial', captions: true, roomVideo: false },
+    }))
+    await call(PERSON, 'clip_create', {
+      ...clipArgs,
+      ...reviewArgs,
+      speaker_legislator_id: LEG_A,
+      confirm_speaker: true,
+      layout: '1x1',
+      style: 'broadcast',
+      room_video: false,
+    })
+    expect(seen[1].body).toMatchObject({
+      layout: '1x1',
+      style: 'editorial',
+      captions: true,
+      roomVideo: false,
+    })
+  })
+
+  it('surfaces clip-api validation errors instead of silently changing layout or theme', async () => {
+    route('POST', /^https:\/\/clip\.test\/v1\/confirmations$/, () => ({ json: { ok: true } }))
+    route('POST', /^https:\/\/clip\.test\/v1\/renders$/, () => ({ status: 400, json: { error: 'theme invalid' } }))
+    const res = await call(PERSON, 'clip_create', {
+      ...clipArgs,
+      ...reviewArgs,
+      speaker_legislator_id: LEG_A,
+      confirm_speaker: true,
+      layout: '16x9',
+      theme: 'sg1-slate',
+    })
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('theme must be')
+    expect(seen.filter((s) => s.url.pathname === '/v1/renders')).toHaveLength(1)
+  })
+
+  it('supports unattributed:true with step-1 quote preview and step-2 unattributed render without calling /v1/confirmations', async () => {
+    route('GET', new RegExp(`^https://clip\\.test/v1/hearings/${HEARING}/window$`), () => ({ json: windowResponse() }))
+    const preview = body(await call(PERSON, 'clip_create', { ...clipArgs, unattributed: true }))
+    expect(preview.result).toMatchObject({
+      created: false,
+      unattributed: true,
+      speaker_review_required: false,
+      quote: 'exact reviewed words',
+      start_ms: 1000,
+      end_ms: 3000,
+      review_token: reviewToken,
+      review_segment_idxs: [1, 2],
+    })
+    expect(seen.some((s) => s.method === 'POST')).toBe(false)
+
+    seen.length = 0
+    route('POST', /^https:\/\/clip\.test\/v1\/renders$/, (req) => ({
+      status: 202,
+      json: { ...render(req.body.title), legislatorId: null, speakerName: null, layout: '16x9', style: 'broadcast', captions: true },
+    }))
+    const created = body(
+      await call(PERSON, 'clip_create', {
+        ...clipArgs,
+        ...reviewArgs,
+        unattributed: true,
+        layout: '16x9',
+      }),
+    )
+    expect(created.result).toMatchObject({
+      created: true,
+      unattributed: true,
+      speaker_confirmed_now: false,
+      clip: { clip_id: CLIP_ID, layout: '16x9', style: 'broadcast', captions: true, speaker: 'Unattributed' },
+    })
+    expect(seen.map((s) => s.url.pathname)).toEqual(['/v1/renders'])
+    expect(seen[0].body).toMatchObject({ legislatorId: null, unattributed: true })
+  })
+
+  it('still enforces strict 2-step speaker confirmation whenever speaker_legislator_id is passed', async () => {
+    route('GET', new RegExp(`^https://clip\\.test/v1/hearings/${HEARING}/window$`), () => ({ json: windowResponse('confirmed') }))
+    const preview = body(
+      await call(PERSON, 'clip_create', {
+        ...clipArgs,
+        ...reviewArgs,
+        speaker_legislator_id: LEG_A,
+      }),
+    )
+    expect(preview.result).toMatchObject({ created: false, speaker_review_required: true })
+    expect(seen.some((s) => s.method === 'POST')).toBe(false)
+
+    seen.length = 0
+    const conflict = await call(PERSON, 'clip_create', {
+      ...clipArgs,
+      ...reviewArgs,
+      speaker_legislator_id: LEG_A,
+      unattributed: true,
+    })
+    expect(conflict.isError).toBe(true)
+    expect(seen).toEqual([])
+  })
+
+  it('maps clip-api 403 feature_not_entitled to a crisp plan message', async () => {
+    route('GET', /^https:\/\/clip\.test\/v1\/me\/renders$/, () => ({ status: 403, json: { error: 'feature_not_entitled' } }))
+    const res = await call(PERSON, 'clip_list_my_clips')
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('Clips are not enabled on this StateGov plan yet. Ask your admin or StateGov to turn Clips on.')
+    expect(res.content[0].text).not.toContain('feature_not_entitled')
+    expect(res.content[0].text).not.toContain('403')
+  })
+
+  it('keeps clip-api 403 not_available on the generic firm-access message', async () => {
+    route('GET', /^https:\/\/clip\.test\/v1\/me\/renders$/, () => ({ status: 403, json: { error: 'not_available' } }))
+    const res = await call(PERSON, 'clip_list_my_clips')
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('member of this firm')
+  })
+
+  it('clip_get returns studio fields, public_url, clean StateGov open_in, and omits bearer-only fileUrl', async () => {
+    route('GET', new RegExp(`^https://clip\\.test/v1/renders/${CLIP_ID}$`), () => ({
+      json: {
+        ...render('[TEST] done clip'),
+        status: 'done',
+        progress: 1,
+        layout: '16x9',
+        style: 'broadcast',
+        captions: false,
+        roomVideo: true,
+        theme: 'sg1-paper',
+        branding: true,
+        fileUrl: 'https://clip.test/v1/renders/done/file',
+        publicUrl: 'https://app.stategov.io/c/watch123',
+      },
+    }))
+    const res = body(await call(PERSON, 'clip_get', { clip_id: CLIP_ID }))
+    expect(res.result.clip).toMatchObject({
+      clip_id: CLIP_ID,
+      status: 'done',
+      ready: true,
+      layout: '16x9',
+      style: 'broadcast',
+      captions: false,
+      room_video: true,
+      theme: 'sg1-paper',
+      branding: true,
+      public_url: 'https://app.stategov.io/c/watch123',
+      open_in: 'StateGov, under Watch -> Your clips',
+    })
+    // clip-api sent no signed link here, so none is invented; the bearer-only fileUrl never leaks.
+    expect(res.result.clip.download_url).toBeNull()
+    expect(JSON.stringify(res.result)).not.toContain('/v1/renders/done/file')
+  })
+
+  it('labels null-legislator renders neutrally on clip_get and clip_list_my_clips when API omits unattributed', async () => {
+    const nullRec = { ...render('[TEST] raw room clip'), legislatorId: null, speakerName: null, layout: '16x9', style: 'broadcast' }
+    route('GET', new RegExp(`^https://clip\\.test/v1/renders/${CLIP_ID}$`), () => ({ json: nullRec }))
+    route('GET', /^https:\/\/clip\.test\/v1\/me\/renders$/, () => ({ json: { renders: [nullRec] } }))
+    const got = body(await call(PERSON, 'clip_get', { clip_id: CLIP_ID }))
+    const listed = body(await call(PERSON, 'clip_list_my_clips'))
+    expect(got.result.clip.speaker).toBe('No legislator attribution')
+    expect(listed.result.clips[0].speaker).toBe('No legislator attribution')
+  })
+
+  it('uses clean StateGov naming across all firm tool descriptions and messages', () => {
+    expect(NO_FIRM_MESSAGE).not.toMatch(/The Clip|The Whip|The Floor/)
+    for (const tool of TOOL_DEFS.filter((t) => t.name.startsWith('clip_') || t.name.startsWith('whip_'))) {
+      expect(tool.description).not.toMatch(/The Clip|The Whip|The Floor/)
+    }
+  })
 })
 
 /* ── The Square ───────────────────────────────────────────────────────────── */
@@ -631,9 +874,9 @@ describe('clip_member_moments', () => {
     expect(res.result.moments[1].speaker).toEqual({ status: 'unverified', legislator_id: null, name: null })
   })
 
-  it('works for a key tied to a firm but not a person, and not for a key with no firm', async () => {
+  it('works for a key tied to a firm but not a person, and not for a key with no firm and no person', async () => {
     expect(body(await call(FIRM_ONLY, 'clip_member_moments', { member: LEG_A })).result.moments).toHaveLength(2)
     const res = await call(NO_ORG, 'clip_member_moments', { member: LEG_A })
-    expect(res.content[0].text).toContain(NO_FIRM_MESSAGE)
+    expect(res.content[0].text).toContain(NO_CLIP_IDENTITY_MESSAGE)
   })
 })

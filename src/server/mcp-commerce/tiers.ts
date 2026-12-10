@@ -81,6 +81,9 @@ const BUILDER_GRANT: Readonly<Record<McpScope, true>> = Object.freeze({
   // The firm workspace (Whip and Clip from chat, server 3.1.0). A firm's own
   // data, reached only with a credential tied to that firm.
   firm: true,
+  // StateGov Clips from chat (server 3.7.0). Pro and Enterprise both resolve to
+  // builder, so this is "Pro and up". clip-api checks the person's own grant too.
+  clips: true,
 })
 
 const FREE_GRANT: Readonly<Partial<Record<McpScope, true>>> = Object.freeze({

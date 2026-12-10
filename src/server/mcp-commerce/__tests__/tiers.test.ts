@@ -91,7 +91,7 @@ describe('tierAllowsScope', () => {
 
   // The paid half of the taxonomy. `money` carries no tools yet (epic 3, story
   // 3.2), but the answer must already be no.
-  it.each(['calendars', 'changes', 'money', 'amendments', 'firm'] as const)(
+  it.each(['calendars', 'changes', 'money', 'amendments', 'firm', 'clips'] as const)(
     'refuses free on %s',
     (scope) => {
       expect(tierAllowsScope('free', scope)).toBe(false)

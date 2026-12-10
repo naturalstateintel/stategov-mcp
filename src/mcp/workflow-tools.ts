@@ -42,7 +42,6 @@
 import { z } from 'zod'
 
 import {
-  getBill,
   getBillCodeContext,
   getHearing,
   listHearings,
@@ -57,6 +56,7 @@ import { tierAllowsScope } from '../server/mcp-commerce/tiers.js'
 import type { McpScope } from '../server/mcp-commerce/scopes.js'
 import { cited, isAbsoluteHttpUrl, preferUrl, substratePath, unavailable, urlLocator, type McpLocator, type McpProvenanceEntry } from './provenance'
 import { APP_BASE, NO_PERSON_MESSAGE } from './member-tools'
+import { getVisibleBill } from './bill-visibility'
 import { centralWallClock, meetingStart } from './pulse-tool'
 import type { StatelegToolContext, ToolDef } from './stateleg-tools'
 
@@ -790,7 +790,8 @@ async function runWatchlistAmendments(a: Record<string, unknown>, signal: AbortS
 
   const page = inSession.slice(offset, offset + limit)
   const scans = await mapBounded(page, BILL_CONCURRENCY, async (b) =>
-    scanBill(b, await bounded('bill record', signal, (s) => getBill(b.measure, b.session, s, JURISDICTION)), since),
+    // getVisibleBill: an operator-hidden bill (W106E) reads exactly like one platform-api cannot find.
+    scanBill(b, await bounded('bill record', signal, (s) => getVisibleBill(b.measure, b.session, s, JURISDICTION)), since),
   )
   signal?.throwIfAborted()
 
@@ -984,7 +985,8 @@ async function runStatutoryContext(a: Record<string, unknown>, signal: AbortSign
   const offset = typeof a.offset === 'number' && Number.isInteger(a.offset) && a.offset >= 0 ? a.offset : 0
 
   const [billRead, contextRead] = await Promise.all([
-    bounded('bill record', signal, (s) => getBill(measure, session, s, JURISDICTION)),
+    // getVisibleBill: a hidden bill fails this read, so its code context is never returned either.
+    bounded('bill record', signal, (s) => getVisibleBill(measure, session, s, JURISDICTION)),
     bounded('Arkansas Code context', signal, (s) => getBillCodeContext(measure, session, s, JURISDICTION)),
   ])
   signal?.throwIfAborted()

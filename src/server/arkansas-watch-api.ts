@@ -31,6 +31,19 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
+    const isRailwayFallback =
+      res.headers.get('x-railway-fallback')?.toLowerCase() === 'true' ||
+      /"message"\s*:\s*"Application not found"/i.test(body)
+    const isCollection =
+      path.startsWith('/api/filers?') || path.startsWith('/api/entity-groups?')
+    if (res.status === 404 && (isRailwayFallback || isCollection)) {
+      const reason = isRailwayFallback
+        ? 'upstream returned Railway 404 fallback (service not found)'
+        : 'upstream mirror returned 404 on collection endpoint'
+      throw new Error(
+        `arkansas-watch ${path} → 503: campaign-finance disclosure API unavailable (${reason})`,
+      )
+    }
     throw new Error(
       `arkansas-watch ${path} → ${res.status}: ${body.slice(0, 200) || res.statusText}`,
     )

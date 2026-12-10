@@ -21,6 +21,10 @@ import { MCP_SOURCE_TYPES } from '../provenance'
 import { MCP_UNAVAILABLE_RETRY_SECONDS } from '../../server/mcp-commerce/errors'
 import { MCP_SCOPES } from '../../server/mcp-commerce/scopes'
 import {
+  INVALID_BILL_REF_MESSAGE,
+  billDiffPath,
+  billNotFoundError,
+  billPath,
   getBill,
   getBillCodeContext,
   getBillDiff,
@@ -30,6 +34,7 @@ import {
   getHearing,
   getLegislator,
   getLegislatorVotes,
+  hiddenBillRefs,
   listAnomalies,
   listBills,
   listHearings,
@@ -55,7 +60,7 @@ import {
   topFilers,
 } from '../../server/arkansas-watch-api'
 import { firmFetch } from '../../server/stategov-firm-apis'
-import { followsFetch } from '../../server/stateleg-follows'
+import { followsFetch, platformServiceFetch } from '../../server/stateleg-follows'
 import { getBody, getItem, getMeeting, getPlace, listPlaces, searchLocal } from '../../server/stategov-square'
 import type { StatelegToolContext, ToolDef } from '../stateleg-tools'
 import type { McpScope } from '../../server/mcp-commerce/scopes'
@@ -88,6 +93,20 @@ vi.mock('../../server/stateleg-api', async (importOriginal) => {
   // against the REAL availability guard so "usable diff" cannot mean one thing
   // here and another in the client.
   isAvailableBillDiff: actual.isAvailableBillDiff,
+  // Operator-hidden bills (W106E): the network read is mocked, the predicate is real.
+  hiddenBillRefs: vi.fn(async () => new Set<string>()),
+  billIsHidden: actual.billIsHidden,
+  billRefKey: actual.billRefKey,
+  // Bill-id checks, route paths and the 404 a hidden bill is refused with are
+  // pure: the real ones, so "rejected locally" is the shipped check.
+  INVALID_BILL_REF_MESSAGE: actual.INVALID_BILL_REF_MESSAGE,
+  StatelegHttpError: actual.StatelegHttpError,
+  isBillRef: actual.isBillRef,
+  assertBillRef: actual.assertBillRef,
+  billPath: actual.billPath,
+  billDiffPath: actual.billDiffPath,
+  billNotFoundError: actual.billNotFoundError,
+  isNotFoundError: actual.isNotFoundError,
   }
 })
 vi.mock('../../server/stateleg-media-api', () => ({
@@ -133,7 +152,7 @@ vi.mock('../../server/stategov-firm-apis', async (importOriginal) => {
 // A person's own follow groups (server 3.3.0). Only the network call is mocked.
 vi.mock('../../server/stateleg-follows', async (importOriginal) => {
   const actual = await importOriginal<typeof FollowsModule>()
-  return { ...actual, followsFetch: vi.fn() }
+  return { ...actual, followsFetch: vi.fn(), platformServiceFetch: vi.fn() }
 })
 vi.mock('../../server/stategov-square', async (importOriginal) => {
   const actual = await importOriginal<typeof SquareModule>()
@@ -182,6 +201,7 @@ const mocks = {
   getEntityGroup: vi.mocked(getEntityGroup),
   firmFetch: vi.mocked(firmFetch),
   followsFetch: vi.mocked(followsFetch),
+  platformServiceFetch: vi.mocked(platformServiceFetch),
   getHearingMoments: vi.mocked(getHearingMoments),
   searchLocal: vi.mocked(searchLocal),
   listPlaces: vi.mocked(listPlaces),
@@ -219,6 +239,11 @@ const FIRM_ARGS = {
   bills: ['HB1001'],
   list: '[TEST] my list',
   committee_name: 'House Public Health',
+  // Server 3.7.0: a member pick to answer, and an alert preset to apply.
+  pick_id: '12121212-1212-4212-8212-121212121212:1000:3000',
+  pick_token: ('v1.' + '123456.test-pick'),
+  verdict: 'yes',
+  preset: 'quiet',
 }
 
 /**
@@ -269,6 +294,21 @@ function mockFirmAndSquare({ urls }: { urls: boolean }) {
       return { members: [], searchedBy: 'keyword', moments: [{ id: 'mo-1', hearingId: 'h-1', hearingTitle: 'T', hearingDate: '2027-01-01', kind: 'committee', startMs: 1000, endMs: 2000, quote: 'q', title: null, speaker }] }
     }
     if (m === 'GET' && p === '/v1/me/renders') return { renders: [render] }
+    // Server 3.7.0: member picks, the digest setting, signed downloads, delete and publish.
+    if (m === 'GET' && p === '/v1/me/moments') {
+      return {
+        legislatorId: 'leg-1',
+        identity: 'verified',
+        settings: { digest: true, email: true },
+        hearings: [{ hearingId: 'h-1', hearingTitle: 'T', hearingDate: '2027-01-01', kind: 'committee', picks: [{ id: 'h-1:1000:3000', hearingId: 'h-1', startMs: 1000, endMs: 3000, durationMs: 2000, quote: 'q', bill: null, reasons: ['2 seconds'], score: { total: 3 }, verdict: null, speaker: null, pickToken: ('v1.' + '123456.test-pick'), stillUrl: null }] }],
+      }
+    }
+    if (m === 'POST' && p === '/v1/me/moments/verdict') return { ok: true, verdict: 'yes', speaker }
+    if (p === '/v1/me/moments/settings') return { legislatorId: 'leg-1', identity: 'verified', settings: { digest: true, email: true } }
+    if (m === 'GET' && p.endsWith('/download-url')) return { url: u('https://clip.test/media/renders/x.mp4?exp=1&sig=s'), expiresAt: '2027-01-01T00:15:00Z', expiresInSeconds: 900 }
+    if (m === 'DELETE' && p.startsWith('/v1/renders/') && !p.endsWith('/publish')) return { ok: true, deleted: true }
+    if (m === 'POST' && p.endsWith('/publish')) return { publicId: 'pub1', publicUrl: u('https://app.stategov.io/c/pub1'), videoUrl: u('https://clip.test/p/pub1.mp4'), downloadUrl: u('https://clip.test/p/pub1.mp4?dl=1'), posterUrl: u('https://clip.test/p/pub1.jpg') }
+    if (m === 'DELETE' && p.endsWith('/publish')) return { ok: true }
     if (m === 'GET' && p.startsWith('/v1/renders/')) return render
     if (m === 'GET' && p.endsWith('/window')) {
       return { hearingId: decodeURIComponent(p.split('/')[3]), hearingTitle: 'T', hearingDate: '2027-01-01', kind: 'committee', videoUrl: '', segments: [{ idx: 1, startMs: 1000, endMs: 2900, text: 'q', speaker, words: [], timing: 'exact' }], review: { token: 'v1.123456.test-review', startMs: 1000, endMs: 3000, segmentIdxs: [1], quote: 'q' } }
@@ -298,6 +338,24 @@ function mockFirmAndSquare({ urls }: { urls: boolean }) {
     if (m === 'GET' && path === '') return { owner: 'user:user_tester', groups: [listGroup, following] }
     if (m === 'PUT') return { accepted: 1, removed: 0, unresolved: [] }
     throw new Error(`no follows fixture for ${m} ${path}`)
+  }) as any)
+  // The person's own alert policy (server 3.7.0), behind platform-api's service twin.
+  const cell = (cadence: string) => ({ cadence, source: 'system_default', locked: false, deliverable: true, blocked_reason: null })
+  const cats = ['agendas', 'hearings', 'bill_moves', 'amendments', 'documents', 'topics', 'team']
+  const policy = {
+    workspace: 'user:user_tester',
+    tenant_key: null,
+    rules: Object.fromEntries(cats.map((c) => [c, { in_app: cell('immediate'), email: cell('off'), sms: cell('off'), push: cell('off') }])),
+    digest_schedule: { frequency: 'daily', times: ['07:00'], timezone: 'America/Chicago', source: 'system_default', locked: false },
+    channels: { in_app: { ready: true, blocked_reason: null }, email: { ready: true, blocked_reason: null }, sms: { ready: false, blocked_reason: 'no_verified_phone' }, push: { ready: false, blocked_reason: 'no_push_device' } },
+    status: 'custom',
+    has_overrides: true,
+    locked_count: 0,
+    revision: 3,
+  }
+  mocks.platformServiceFetch.mockImplementation((async (_user: string, path: string) => {
+    if (path === '/api/service/alert-policy') return policy
+    throw new Error(`no service fixture for ${path}`)
   }) as any)
   const body = { id: FIRM_ARGS.body_id, level: 'city', kind: 'council', name: 'Testville City Council', short_name: 'Council', coverage: {} }
   const source = { id: 's1', kind: 'minutes', title: 'Minutes', url: u('https://testville.example/minutes.pdf'), publisher: 'Testville', published_at: null, retrieved_at: null }
@@ -433,6 +491,16 @@ const EXPECTED_TOOLS = [
   'get_watched_agenda',
   'get_watchlist_amendments',
   'get_bill_statutory_context',
+  // Server 3.7.0 (clip-tools.ts, alert-tools.ts).
+  'clip_moments_mine',
+  'clip_moment_verdict',
+  'clip_moments_settings',
+  'clip_list',
+  'clip_download_url',
+  'clip_delete',
+  'clip_publish',
+  'alerts_settings_get',
+  'alerts_settings_update',
 ]
 
 /** The AD-7 scope each tool is priced under. A change here must be deliberate. */
@@ -481,11 +549,23 @@ const EXPECTED_SCOPES: Record<string, McpScope> = {
   whip_add_note: 'firm',
   whip_assign_legislator: 'firm',
   whip_create_count: 'firm',
-  clip_search_moments: 'firm',
-  clip_member_moments: 'firm',
-  clip_list_my_clips: 'firm',
-  clip_get: 'firm',
-  clip_create: 'firm',
+  // Server 3.7.0 moved the clip tools to their own `clips` scope (builder holds
+  // it, so no Builder caller lost anything), because a solo Pro person has no firm.
+  clip_search_moments: 'clips',
+  clip_member_moments: 'clips',
+  clip_list_my_clips: 'clips',
+  clip_get: 'clips',
+  clip_create: 'clips',
+  clip_moments_mine: 'clips',
+  clip_moment_verdict: 'clips',
+  clip_moments_settings: 'clips',
+  clip_list: 'clips',
+  clip_download_url: 'clips',
+  clip_delete: 'clips',
+  clip_publish: 'clips',
+  // A person's own alert settings, priced with their own lists and follows.
+  alerts_settings_get: 'firm',
+  alerts_settings_update: 'firm',
   // The Square's records are public local government records, priced with the
   // other public legislative reads.
   square_search: 'commodity',
@@ -649,8 +729,14 @@ function mockMoneySubstrate() {
   mocks.getEntityGroup.mockResolvedValue(moneyGroupDetail() as any)
 }
 
+/** The bill record the bill-route visibility gate reads by default: visible. */
+const VISIBLE_BILL = { id: 'b-visible', bill_id: 'HB1001', session_code: '2025R', title: 'AN ACT FOR TESTING', status: 'filed' }
+
 beforeEach(() => {
   vi.clearAllMocks()
+  // get_bill_votes and get_bill_version_diff read the bill record first to
+  // refuse a hidden bill; a test about a hidden bill overrides this.
+  mocks.getBill.mockResolvedValue(VISIBLE_BILL as any)
 })
 
 // `clearAllMocks` wipes call records but LEAVES a `spyOn` replacement installed,
@@ -660,6 +746,212 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
+})
+
+describe('operator-hidden bills never reach an answer (W106E)', () => {
+  const visible = { id: 'b-2', bill_id: 'HB1001', title: 'AN ACT CONCERNING WATER', session_code: '2027R', status: 'filed' }
+  const hiddenRow = { id: 'b-1', bill_id: 'SB1', title: 'AN ACT FOR A SESSION', session_code: '2027R', status: 'filed' }
+  const testBill = { id: 'b-3', bill_id: 'SB2', title: 'TEST BILL FOR ENGROSSING', session_code: '2027R', status: 'filed' }
+
+  beforeEach(() => {
+    vi.mocked(hiddenBillRefs).mockResolvedValue(new Set(['2027R:SB1']))
+  })
+
+  it('search_bills drops hidden bills and clerk test bills, and lowers the total', async () => {
+    mocks.listBills.mockResolvedValue({ total: 3, limit: 50, offset: 0, bills: [hiddenRow, visible, testBill] } as any)
+    const h = captureHandlers()
+    const res = await h.search_bills({ q: 'act' }, {})
+    const data = payload(res)
+    expect(data.bills.map((b: any) => b.bill_id)).toEqual(['HB1001'])
+    expect(data.total).toBe(1)
+    expect(JSON.stringify(provenance(res))).not.toContain('SB1')
+  })
+
+  it('search_bills passes a page with nothing hidden through unchanged', async () => {
+    const page = { total: 1, limit: 50, offset: 0, bills: [visible] }
+    mocks.listBills.mockResolvedValue(page as any)
+    expect(payload(await captureHandlers().search_bills({ q: 'water' }, {}))).toEqual(page)
+  })
+
+  it('get_bill answers a hidden bill exactly like an unknown one', async () => {
+    mocks.getBill.mockResolvedValue({ ...hiddenRow, session: { code: '2027R', year: 2027, name: 'R' } } as any)
+    const res = await captureHandlers().get_bill({ bill_id: 'SB1', session_code: '2027R' }, {})
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('404')
+    expect(res.content[0].text).not.toContain('AN ACT FOR A SESSION')
+  })
+
+  it('get_bill refuses a clerk test bill even when the hidden list is empty', async () => {
+    vi.mocked(hiddenBillRefs).mockResolvedValue(new Set())
+    mocks.getBill.mockResolvedValue({ ...testBill, session: { code: '2027R', year: 2027, name: 'R' } } as any)
+    const res = await captureHandlers().get_bill({ bill_id: 'SB2' }, {})
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).not.toContain('ENGROSSING')
+  })
+
+  it('get_bill still serves a visible bill', async () => {
+    mocks.getBill.mockResolvedValue({ ...visible, session: { code: '2027R', year: 2027, name: 'R' } } as any)
+    const res = await captureHandlers().get_bill({ bill_id: 'HB1001' }, {})
+    expect(res.isError).toBeFalsy()
+    expect(payload(res).bill_id).toBe('HB1001')
+  })
+})
+
+/* ── Security review (W106C) P1 #1, P1 #2, P2 #4 ──────────────────────────── */
+
+describe('bill tools refuse a non-bill id before any upstream call (W106C P1 #1)', () => {
+  const BAD = ['hidden', '..', '.', '../hidden', 'HB1001/votes', '']
+
+  it.each(BAD)('get_bill(%j) is rejected locally', async (bad) => {
+    const res = await captureHandlers().get_bill({ bill_id: bad }, {})
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain(INVALID_BILL_REF_MESSAGE)
+    expect(mocks.getBill).not.toHaveBeenCalled()
+    expect(hiddenBillRefs).not.toHaveBeenCalled()
+  })
+
+  it.each(BAD)('get_bill_votes and get_bill_version_diff(%j) are rejected locally', async (bad) => {
+    const h = captureHandlers()
+    for (const res of [
+      await h.get_bill_votes({ bill_id: bad }, {}),
+      await h.get_bill_version_diff({ bill_id: bad, from_doc: 1, to_doc: 2 }, {}),
+    ]) {
+      expect(res.isError).toBe(true)
+      expect(res.content[0].text).toContain(INVALID_BILL_REF_MESSAGE)
+    }
+    expect(mocks.getBill).not.toHaveBeenCalled()
+    expect(mocks.getBillVotes).not.toHaveBeenCalled()
+    expect(mocks.getBillDiff).not.toHaveBeenCalled()
+    expect(hiddenBillRefs).not.toHaveBeenCalled()
+  })
+
+  it('the published input schema refuses them too, and accepts measure numbers and UUIDs', () => {
+    for (const name of ['get_bill', 'get_bill_votes', 'get_bill_version_diff']) {
+      const schema = TOOL_DEFS.find((d) => d.name === name)!.inputSchema.bill_id as z.ZodTypeAny
+      for (const bad of BAD) expect(schema.safeParse(bad).success, `${name} ${bad}`).toBe(false)
+      for (const good of ['HB1001', 'SB 12', 'hjr1', '0f8fad5b-d9cb-469f-a165-70867728950e']) {
+        expect(schema.safeParse(good).success, `${name} ${good}`).toBe(true)
+      }
+    }
+  })
+})
+
+describe('every sibling bill tool hides an operator-hidden bill (W106C P1 #2, P2 #4)', () => {
+  const UUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+  const hiddenRecord = { id: UUID, bill_id: 'SB1', title: 'AN ACT FOR A SESSION', session_code: '2027R', session: { code: '2027R', year: 2027, name: 'R' } }
+  const DIFF_ARGS = { from_doc: 12, to_doc: 19 }
+
+  beforeEach(() => {
+    vi.mocked(hiddenBillRefs).mockResolvedValue(new Set(['2027R:SB1']))
+    mocks.getBill.mockResolvedValue(hiddenRecord as any)
+    mocks.getBillVotes.mockResolvedValue({ votes: [{ vote_id: 'v-secret', source_url: 'https://www.arkleg.state.ar.us/rc/secret' }] } as any)
+    mocks.getBillDiff.mockResolvedValue({ available: false, reason: 'same_version', message: 'SECRET DIFF', from_version: null, to_version: null, summary: null, segments: null } as any)
+  })
+
+  it('get_bill refuses with the same message platform-api gives an unknown bill, session or not', async () => {
+    const h = captureHandlers()
+    const withSession = await h.get_bill({ bill_id: 'SB1', session_code: '2027R' }, {})
+    expect(withSession.content[0].text).toBe(
+      `Tool "get_bill" failed: stateleg /api/bills/SB1?session_code=2027R → 404: {"detail":"Bill SB1 not found"}`,
+    )
+    const bare = await h.get_bill({ bill_id: 'SB1' }, {})
+    expect(bare.content[0].text).toBe(`Tool "get_bill" failed: stateleg /api/bills/SB1 → 404: {"detail":"Bill SB1 not found"}`)
+
+    // An unknown bill, as `get` reports it, reads identically.
+    mocks.getBill.mockRejectedValue(billNotFoundError(billPath('SB1', '', '2027R'), 'SB1'))
+    const unknown = await h.get_bill({ bill_id: 'SB1', session_code: '2027R' }, {})
+    expect(unknown.content[0].text).toBe(withSession.content[0].text)
+  })
+
+  it.each([
+    ['a measure with session', { bill_id: 'SB1', session_code: '2027R' }],
+    ['a measure with no session', { bill_id: 'SB1' }],
+    ['a differently spelled measure', { bill_id: 'SB 01', session_code: '2027r' }],
+    ['the bill UUID', { bill_id: UUID }],
+  ])('get_bill_votes refuses %s with its own route 404', async (_label, args) => {
+    const res = await captureHandlers().get_bill_votes(args, {})
+    expect(res.isError).toBe(true)
+    const path = billPath(args.bill_id, '/votes', (args as { session_code?: string }).session_code)
+    expect(res.content[0].text).toBe(`Tool "get_bill_votes" failed: ${billNotFoundError(path, args.bill_id).message}`)
+    expect(res.content[0].text).not.toContain('v-secret')
+  })
+
+  it('get_bill_votes refuses a bill hidden by UUID on the list', async () => {
+    vi.mocked(hiddenBillRefs).mockResolvedValue(new Set([UUID.toUpperCase()]))
+    mocks.getBill.mockResolvedValue({ ...hiddenRecord, bill_id: 'HB77', session_code: '2027R' } as any)
+    const res = await captureHandlers().get_bill_votes({ bill_id: 'HB77' }, {})
+    expect(res.isError).toBe(true)
+    expect(res.content[0].text).toContain('→ 404: {"detail":"Bill HB77 not found"}')
+  })
+
+  it('get_bill_votes fails closed when the bill record cannot be read, and maps its 404 onto the votes route', async () => {
+    mocks.getBill.mockRejectedValue(new Error('stateleg /api/bills/SB1 → 503: down'))
+    const down = await captureHandlers().get_bill_votes({ bill_id: 'SB1' }, {})
+    expect(down.isError).toBe(true)
+    expect(down.content[0].text).not.toContain('v-secret')
+
+    mocks.getBill.mockRejectedValue(billNotFoundError(billPath('SB1', ''), 'SB1'))
+    const missing = await captureHandlers().get_bill_votes({ bill_id: 'SB1' }, {})
+    expect(missing.content[0].text).toBe(`Tool "get_bill_votes" failed: stateleg /api/bills/SB1/votes → 404: {"detail":"Bill SB1 not found"}`)
+  })
+
+  it.each([
+    ['a measure with session', { bill_id: 'SB1', session_code: '2027R' }],
+    ['a measure with no session', { bill_id: 'SB1' }],
+    ['the bill UUID', { bill_id: UUID }],
+  ])('get_bill_version_diff refuses %s with its own route 404', async (_label, args) => {
+    const res = await captureHandlers().get_bill_version_diff({ ...args, ...DIFF_ARGS }, {})
+    expect(res.isError).toBe(true)
+    const path = billDiffPath(args.bill_id, 12, 19, (args as { session_code?: string }).session_code)
+    expect(res.content[0].text).toBe(`Tool "get_bill_version_diff" failed: ${billNotFoundError(path, args.bill_id).message}`)
+    expect(res.content[0].text).not.toContain('SECRET DIFF')
+  })
+
+  it('get_bill_votes and get_bill_version_diff still serve a visible bill', async () => {
+    mocks.getBill.mockResolvedValue({ ...hiddenRecord, id: 'b-9', bill_id: 'HB1001', title: 'AN ACT CONCERNING WATER' } as any)
+    const h = captureHandlers()
+    const votes = await h.get_bill_votes({ bill_id: 'HB1001' }, {})
+    expect(votes.isError).toBeFalsy()
+    expect(payload(votes).votes[0].vote_id).toBe('v-secret')
+    const diff = await h.get_bill_version_diff({ bill_id: 'HB1001', ...DIFF_ARGS }, {})
+    expect(diff.isError).toBeFalsy()
+  })
+
+  it('get_legislator_sponsored_bills drops hidden bills and clerk test bills from the list and the count', async () => {
+    mocks.getLegislator.mockResolvedValue({
+      id: 'leg-1',
+      full_name: 'Pat Fakename',
+      chamber: 'S',
+      party: 'R',
+      district: '9',
+      bills: [
+        { bill_id: 'SB1', title: 'AN ACT FOR A SESSION', session_code: '2027R', sponsor_type: 'primary' },
+        { bill_id: 'SB 01', title: 'AN ACT FOR A SESSION', session_code: '2027R', sponsor_type: 'primary' },
+        { bill_id: 'SB2', title: 'TEST BILL FOR ENGROSSING', session_code: '2027R', sponsor_type: 'primary' },
+        { bill_id: 'SB3', title: 'AN ACT CONCERNING ROADS', session_code: '2027R', sponsor_type: 'primary' },
+      ],
+    } as any)
+    const h = captureHandlers()
+    for (const args of [{ legislator_id: 'leg-1' }, { legislator_id: 'leg-1', session_code: '2027R' }]) {
+      const res = await h.get_legislator_sponsored_bills(args, {})
+      const data = payload(res)
+      expect(data.bills.map((b: any) => b.bill_id)).toEqual(['SB3'])
+      expect(data.bill_count).toBe(1)
+      expect(JSON.stringify(provenance(res))).not.toMatch(/SB1|SB2/)
+    }
+  })
+
+  it('get_legislator_votes drops roll calls on a hidden bill', async () => {
+    mocks.getLegislatorVotes.mockResolvedValue({
+      votes: [
+        { vote_id: 'v-hidden', bill_id: 'SB1', bill_title: 'AN ACT FOR A SESSION', session_code: '2027R', source_url: 'https://www.arkleg.state.ar.us/rc/1' },
+        { vote_id: 'v-test', bill_id: 'SB2', bill_title: 'TEST BILL FOR ENGROSSING', session_code: '2027R', source_url: 'https://www.arkleg.state.ar.us/rc/2' },
+        { vote_id: 'v-ok', bill_id: 'SB3', bill_title: 'AN ACT CONCERNING ROADS', session_code: '2027R', source_url: 'https://www.arkleg.state.ar.us/rc/3' },
+      ],
+    } as any)
+    const res = await captureHandlers().get_legislator_votes({ legislator_id: 'leg-1' }, {})
+    expect(payload(res).votes.map((v: any) => v.vote_id)).toEqual(['v-ok'])
+  })
 })
 
 describe('tool registry', () => {
@@ -708,7 +1000,9 @@ describe('tool registry', () => {
     // read-only annotations.
     // 3.6.0 is the additive MINOR for the watched-agenda, watched-amendment and
     // statutory-context tools and four built-in prompts.
-    expect(SERVER_INFO.version).toBe('3.6.0')
+    // 3.7.0 is the MINOR for creative clipping (the `clips` scope, solo Pro
+    // clips, signed downloads), alert settings and hidden-bill filtering.
+    expect(SERVER_INFO.version).toBe('3.7.0')
     expect(SERVER_INFO.version.startsWith('1.')).toBe(false)
     expect(SERVER_INFO.version.startsWith('2.')).toBe(false)
   })
@@ -2217,7 +2511,7 @@ describe('bill tools', () => {
     const h = captureHandlers()
     mocks.getBill.mockResolvedValue({ bill_id: 'HB1001' } as any)
     const res = await h.get_bill({ bill_id: 'HB1001', session_code: '2025R' }, {})
-    expect(mocks.getBill).toHaveBeenCalledWith('HB1001', '2025R', undefined)
+    expect(mocks.getBill).toHaveBeenCalledWith('HB1001', '2025R', undefined, undefined)
     expect(payload(res).bill_id).toBe('HB1001')
   })
 
@@ -3641,8 +3935,8 @@ describe('get_recent_changes (firm feed)', () => {
 describe('error shaping', () => {
   it('returns isError + a message when a client throws', async () => {
     const h = captureHandlers()
-    mocks.getBill.mockRejectedValue(new Error('stateleg /api/bills/HBX → 404: not found'))
-    const res = await h.get_bill({ bill_id: 'HBX' }, {})
+    mocks.getBill.mockRejectedValue(new Error('stateleg /api/bills/HB9999 → 404: not found'))
+    const res = await h.get_bill({ bill_id: 'HB9999' }, {})
     expect(res.isError).toBe(true)
     expect(res.content[0].text).toContain('get_bill')
     expect(res.content[0].text).toContain('404')
@@ -5040,6 +5334,17 @@ describe('tier gate (story 1.5)', () => {
       get_watched_agenda: 'followsFetch',
       get_watchlist_amendments: 'followsFetch',
       get_bill_statutory_context: 'getBillCodeContext',
+      // Server 3.7.0. Clip tools may make several clip-api calls per call; the
+      // alert tools read the policy (and write it) through the service twin.
+      clip_moments_mine: 'firmFetch',
+      clip_moment_verdict: 'firmFetch',
+      clip_moments_settings: 'firmFetch',
+      clip_list: 'firmFetch',
+      clip_download_url: 'firmFetch',
+      clip_delete: 'firmFetch',
+      clip_publish: 'firmFetch',
+      alerts_settings_get: 'platformServiceFetch',
+      alerts_settings_update: 'platformServiceFetch',
     }
     // Every tool is covered, so a new tool cannot join the registry and skip
     // this proof.
@@ -5093,7 +5398,7 @@ describe('tier gate (story 1.5)', () => {
           expect(body.reason, def.name).toMatch(/hearing-level, never turn-level/i)
         }
       }
-      if (mock === mocks.firmFetch || mock === mocks.followsFetch) expect(mock.mock.calls.length - before, def.name).toBeGreaterThanOrEqual(25)
+      if (mock === mocks.firmFetch || mock === mocks.followsFetch || mock === mocks.platformServiceFetch) expect(mock.mock.calls.length - before, def.name).toBeGreaterThanOrEqual(25)
       else if (mock) expect(mock.mock.calls.length - before, def.name).toBe(25)
     }
     expect(rejected).toEqual([])

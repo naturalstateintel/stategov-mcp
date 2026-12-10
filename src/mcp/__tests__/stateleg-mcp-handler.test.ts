@@ -22,7 +22,9 @@ import { MCP_SCOPES } from '../../server/mcp-commerce/scopes.js'
 import { SERVER_INFO, TOOL_DEFS } from '../stateleg-tools'
 import {
   MCP_MAX_REQUEST_BODY_BYTES,
+  URL_CREDENTIAL_HINT,
   createStatelegMcpHandler,
+  redactSensitiveText,
   resetOriginWarningsForTesting,
   resetTierWarningsForTesting,
 } from '../stateleg-mcp-handler'
@@ -605,80 +607,91 @@ describe('a credential carried in the URL', () => {
     pathAndQuery: string,
     body: unknown,
     headers: Record<string, string> = {},
-  ): Promise<{ status: number; text: string }> {
+  ): Promise<{ status: number; text: string; headers: Headers }> {
     const res = await fetch(`${baseUrl}${pathAndQuery}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: MCP_ACCEPT, ...headers },
       body: JSON.stringify(body),
     })
-    return { status: res.status, text: await res.text() }
+    return { status: res.status, text: await res.text(), headers: res.headers }
   }
 
-  it('accepts the credential as a path segment: /mcp/<key>', async () => {
+  it('rejects /mcp/<key> with 401 and Authorization: Bearer header hint', async () => {
     const { token } = await seedCredential()
-    const init = await postTo(`/mcp/${token}`, rpc('initialize', INITIALIZE_PARAMS))
-    expect(init.status).toBe(200)
-    expect(init.text).toContain('serverInfo')
-    const list = await postTo(`/mcp/${token}`, rpc('tools/list'))
-    expect(list.status).toBe(200)
-    expect(list.text).toContain('search_bills')
+    const res = await postTo(`/mcp/${token}`, rpc('initialize', INITIALIZE_PARAMS))
+    expect(res.status).toBe(401)
+    expect(res.headers.get('www-authenticate')).toContain('Bearer')
+    expect(res.headers.get('cache-control')).toContain('no-store')
+    const body = JSON.parse(res.text)
+    expect(body.error.data.code).toBe('unauthenticated')
+    expect(body.error.message).toBe(URL_CREDENTIAL_HINT)
+    expect(res.text).not.toContain(token)
+    expect(logged.join('\n')).not.toContain(token)
   }, 20_000)
 
-  it('accepts the credential as ?key=', async () => {
+  it('rejects ?key=<token> with 401 and Authorization: Bearer header hint', async () => {
     const { token } = await seedCredential()
     const res = await postTo(`/mcp?key=${encodeURIComponent(token)}`, rpc('tools/list'))
-    expect(res.status).toBe(200)
-    expect(res.text).toContain('search_bills')
+    expect(res.status).toBe(401)
+    expect(JSON.parse(res.text).error.message).toBe(URL_CREDENTIAL_HINT)
+    expect(res.text).not.toContain(token)
+    expect(logged.join('\n')).not.toContain(token)
   }, 20_000)
 
-  it('rejects an unknown, malformed or revoked URL credential with the same 401 body', async () => {
+  it('rejects URL path credentials even when a valid Bearer header is also present', async () => {
+    const { token } = await seedCredential()
+    const res = await postTo(`/mcp/${token}`, rpc('tools/list'), {
+      authorization: `Bearer ${token}`,
+    })
+    expect(res.status).toBe(401)
+    expect(JSON.parse(res.text).error.message).toBe(URL_CREDENTIAL_HINT)
+    expect(res.text).not.toContain(token)
+  }, 20_000)
+
+  it('rejects unknown, malformed, and revoked URL path tokens uniformly without leaking them', async () => {
     const { token, credentialId } = await seedCredential()
     await db
       .update(mcpCredentials)
       .set({ revokedAt: new Date() })
       .where(eq(mcpCredentials.id, credentialId))
-    const unknown = await postTo(
+    for (const p of [
       '/mcp/sg_live_0000000000000000000000000000000000000000000',
-      rpc('tools/list'),
-    )
-    const junk = await postTo('/mcp/not-a-token', rpc('tools/list'))
-    const badEncoding = await postTo('/mcp/%E0%A4%A', rpc('tools/list'))
-    const none = await post(rpc('tools/list'))
-    for (const res of [unknown, junk, badEncoding]) {
+      '/mcp/not-a-token',
+      '/mcp/%E0%A4%A',
+      `/mcp/${token}`,
+    ]) {
+      const res = await postTo(p, rpc('tools/list'))
       expect(res.status).toBe(401)
-      expect(res.text).toBe(none.text)
+      expect(JSON.parse(res.text).error.data.code).toBe('unauthenticated')
+      expect(JSON.parse(res.text).error.message).toBe(URL_CREDENTIAL_HINT)
+      expect(res.text).not.toContain(token)
     }
-    const revoked = await postTo(`/mcp/${token}`, rpc('tools/list'))
-    expect(revoked.status).toBe(401)
-    expect(JSON.parse(revoked.text).error.data.code).toBe('credential_revoked')
+    expect(logged.join('\n')).not.toContain(token)
   }, 20_000)
 
-  it('lets a Bearer header win over the URL credential', async () => {
-    const { token } = await seedCredential()
-    const res = await postTo(`/mcp/${token}`, rpc('tools/list'), {
-      authorization: 'Bearer sg_live_0000000000000000000000000000000000000000000',
-    })
-    expect(res.status).toBe(401)
-  }, 20_000)
-
-  it('404s deeper paths and 405s a GET on the key path', async () => {
+  it('404s deeper paths and trailing slash, and 401s GET on a URL key path', async () => {
     const { token } = await seedCredential()
     const deeper = await postTo(`/mcp/${token}/extra`, rpc('tools/list'))
     expect(deeper.status).toBe(404)
     const empty = await postTo('/mcp/', rpc('tools/list'))
     expect(empty.status).toBe(404)
     const get = await fetch(`${baseUrl}/mcp/${token}`)
-    expect(get.status).toBe(405)
+    expect(get.status).toBe(401)
+    expect((await get.json()).error.message).toBe(URL_CREDENTIAL_HINT)
   }, 20_000)
 
-  it('leaks the URL credential in no response body and no log line', async () => {
-    const { token } = await seedCredential()
-    const ok = await postTo(`/mcp/${token}`, rpc('tools/list'))
-    const q = await postTo(`/mcp?key=${token}`, rpc('tools/list'))
-    expect(ok.text).not.toContain(token)
-    expect(q.text).not.toContain(token)
-    expect(logged.join('\n')).not.toContain(token)
-  }, 20_000)
+  it('redacts sg_live_, Bearer tokens, ?key=, and /mcp/<segment> from diagnostic strings', () => {
+    const sample =
+      'POST https://mcp.stategov.io/mcp/sg_live_abc123XYZ999?key=secret99 Authorization: Bearer eyJhbGciOi.payload.sig /mcp/session_opaque_tok_12345'
+    const safe = redactSensitiveText(sample)
+    expect(safe).not.toContain('abc123XYZ999')
+    expect(safe).not.toContain('secret99')
+    expect(safe).not.toContain('eyJhbGciOi')
+    expect(safe).not.toContain('session_opaque_tok_12345')
+    expect(safe).toContain('/mcp/[REDACTED]')
+    expect(safe).toContain('key=[REDACTED]')
+    expect(safe).toContain('Bearer [REDACTED]')
+  })
 })
 
 describe('fail closed', () => {

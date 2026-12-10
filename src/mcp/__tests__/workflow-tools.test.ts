@@ -18,6 +18,7 @@ import {
 } from '../workflow-tools'
 import { NO_PERSON_MESSAGE } from '../member-tools'
 import { resetReadCacheForTesting } from '../../server/read-cache'
+import { resetHiddenBillRefsForTesting } from '../../server/stateleg-api'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { FollowGroup } from '../../server/stateleg-follows'
 
@@ -151,8 +152,8 @@ describe('workflow tools registration', () => {
     expect(WATCHED_AGENDA_TOOL_DEF.scope).toBe('firm')
     expect(WATCHLIST_AMENDMENTS_TOOL_DEF.scope).toBe('firm')
     expect(STATUTORY_CONTEXT_TOOL_DEF.scope).toBe('amendments')
-    expect(TOOL_DEFS).toHaveLength(52)
-    expect(TOOL_DEFS.filter((d) => d.writes)).toHaveLength(9)
+    expect(TOOL_DEFS).toHaveLength(61)
+    expect(TOOL_DEFS.filter((d) => d.writes)).toHaveLength(14)
   })
 
   it('names only the live app, and makes no uptime claim, in its descriptions', () => {
@@ -605,7 +606,8 @@ describe('get_watchlist_amendments for a builder with a list', () => {
     expect(result.coverage_note).toMatch(/not an engrossed version/)
 
     // Each read is scoped to the session and Arkansas.
-    for (const s of seen.filter((x) => x.url.pathname.startsWith('/api/bills/'))) {
+    // (The hidden-bill list is global and takes no scope.)
+    for (const s of seen.filter((x) => x.url.pathname.startsWith('/api/bills/') && x.url.pathname !== '/api/bills/hidden')) {
       expect(s.url.searchParams.get('session_code')).toBe('2027R')
       expect(s.url.searchParams.get('jurisdiction')).toBe('AR')
     }
@@ -797,7 +799,7 @@ describe('get_bill_statutory_context', () => {
     expect(byId['2027R:HB1001:code:Ark. Code Ann. § 6-4-101#3'].locator).toEqual(fallback)
     for (const e of provenance) expect(e.source_type).toBe('bill')
 
-    for (const s of seen) {
+    for (const s of seen.filter((x) => x.url.pathname !== '/api/bills/hidden')) {
       expect(s.url.searchParams.get('session_code')).toBe('2027R')
       expect(s.url.searchParams.get('jurisdiction')).toBe('AR')
     }
@@ -881,5 +883,45 @@ describe('get_bill_statutory_context', () => {
     await expect(STATUTORY_CONTEXT_TOOL_DEF.run({ bill_id: 'roads', session_code: '2027R' }, undefined, BUILDER)).rejects.toThrow(/bill number/)
     await expect(STATUTORY_CONTEXT_TOOL_DEF.run({ bill_id: 'HB1', session_code: 'x' }, undefined, BUILDER)).rejects.toThrow(/session code/)
     expect(seen).toEqual([])
+  })
+})
+
+/* ═══ Security review (W106C) P1 #2: operator-hidden bills ═════════════════ */
+
+describe('workflow tools never read an operator-hidden bill (W106C)', () => {
+  beforeEach(() => {
+    resetHiddenBillRefsForTesting()
+    // Spelled differently from the watch list on purpose: the match is normalized.
+    route(/^https:\/\/platform\.test\/api\/bills\/hidden$/, () => ({ json: { refs: ['AR:2027R:SB02', '2027R:HB-1001'] } }))
+  })
+
+  it('get_watchlist_amendments reads a hidden bill exactly like one platform-api cannot find', async () => {
+    amendmentRoutes()
+    const { result } = await call('get_watchlist_amendments', { ...SCAN, watch_list_id: 'my-campus' })
+    const text = JSON.stringify(result)
+    // Neither hidden bill's record reaches the answer.
+    expect(text).not.toContain('SB2-S1.pdf')
+    expect(text).not.toContain('An act SB2')
+    expect(text).not.toContain('HB1001-H1.pdf')
+    expect(text).not.toContain('An act HB1001')
+    const failed = result.failed_bills.map((b: any) => b.bill_id).sort()
+    expect(failed).toEqual(['HB1001', 'HB4', 'SB2'])
+    // A hidden bill and an unknown one carry the same reason.
+    const reasons = new Set(result.failed_bills.map((b: any) => b.reason))
+    expect(reasons.size).toBe(1)
+  })
+
+  it('get_bill_statutory_context refuses a hidden bill and returns none of its code context', async () => {
+    statuteRoutes({ json: CONTEXT })
+    const hidden = await callError('get_bill_statutory_context', STATUTE)
+    expect(hidden).toMatch(/could not read HB1001 of session 2027R/)
+    expect(hidden).not.toContain('6-1-101')
+
+    // Same answer as a bill platform-api does not have.
+    resetReadCacheForTesting()
+    resetHiddenBillRefsForTesting()
+    routes = []
+    statuteRoutes({ json: CONTEXT }, { status: 404, json: { detail: 'Bill HB1001 not found' } })
+    expect(await callError('get_bill_statutory_context', STATUTE)).toBe(hidden)
   })
 })

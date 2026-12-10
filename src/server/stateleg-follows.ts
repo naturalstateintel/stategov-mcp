@@ -26,6 +26,7 @@ import {
   isAiConnectorsBlocked,
 } from './org-ai-policy'
 import { statelegBase } from './stateleg-api'
+import { safeErrorCode, safeErrorDetail } from './upstream-error-text'
 
 import { ACTING_ORG_HEADER, ACTING_USER_HEADER, SERVICE_TOKEN_HEADER } from './stategov-firm-apis'
 
@@ -59,6 +60,8 @@ export interface FollowGroup {
   muted_terms?: Array<string>
   app_state?: unknown
   updated_at?: string | null
+  /** This list's own alert setting (`GroupAlertsOut`); null or absent means every update. */
+  alerts?: { mode: 'all' | 'stages' | 'off'; stages: Array<string>; campuses: Array<string>; excluded: Array<string> } | null
 }
 
 export interface FollowsSnapshot {
@@ -132,14 +135,17 @@ export function followsConfigured(): boolean {
   return token().length > 0
 }
 
-function failureSentence(status: number, detail: string | null): string {
+/** Which person-owned surface a service call reaches, for the words a refusal uses. */
+export type ServiceSurface = 'watch lists' | 'alert settings'
+
+function failureSentence(status: number, detail: string | null, surface: ServiceSurface = 'watch lists'): string {
   if (status === 401) {
-    return 'StateGov did not accept this AI server for watch lists. This is a StateGov setup problem, not yours; tell your StateGov contact.'
+    return `StateGov did not accept this AI server for ${surface}. This is a StateGov setup problem, not yours; tell your StateGov contact.`
   }
   if (status === 413) return detail ? `StateGov refused: ${detail}.` : 'That is more than a watch list can hold.'
   if (status === 400 || status === 422) return detail ? `StateGov refused that change: ${detail}.` : 'StateGov refused that change.'
-  if (status >= 500) return `StateGov watch lists are not answering right now (${status}); try again shortly.`
-  return `StateGov watch lists refused the request (${status}).`
+  if (status >= 500) return `StateGov ${surface} are not answering right now (${status}); try again shortly.`
+  return `StateGov ${surface} refused the request (${status}).`
 }
 
 /**
@@ -149,17 +155,34 @@ function failureSentence(status: number, detail: string | null): string {
 export async function followsFetch<T>(
   userId: string,
   path: '' | `/groups/${string}`,
-  init: {
-    method?: 'GET' | 'PUT' | 'DELETE'
-    body?: unknown
-    signal?: AbortSignal
-    /** The principal's Clerk org, when it has one. Never from a tool argument. */
-    actingOrgId?: string | null
-  } = {},
+  init: ServiceFetchInit = {},
+): Promise<T> {
+  return platformServiceFetch<T>(userId, `/api/service/follows${path}`, init, 'watch lists')
+}
+
+export interface ServiceFetchInit {
+  method?: 'GET' | 'PUT' | 'PATCH' | 'DELETE'
+  body?: unknown
+  signal?: AbortSignal
+  /** The principal's Clerk org, when it has one. Never from a tool argument. */
+  actingOrgId?: string | null
+}
+
+/**
+ * One call to a platform-api person service route (`/api/service/...`) as the
+ * person named by `userId`, which must come from the server-resolved principal.
+ * Same secret, headers and SG-59 org policy handling as the follows path.
+ */
+export async function platformServiceFetch<T>(
+  userId: string,
+  servicePath: `/api/service/${string}`,
+  init: ServiceFetchInit = {},
+  surface: ServiceSurface = 'watch lists',
 ): Promise<T> {
   const secret = token()
   if (!secret) {
-    throw new FollowsApiError(0, 'not_configured', 'Watch lists are not connected to this AI server yet. Tell your StateGov contact.')
+    const what = surface === 'watch lists' ? 'Watch lists are' : 'Alert settings are'
+    throw new FollowsApiError(0, 'not_configured', `${what} not connected to this AI server yet. Tell your StateGov contact.`)
   }
   const headers: Record<string, string> = {
     accept: 'application/json',
@@ -174,12 +197,14 @@ export async function followsFetch<T>(
   }
   if (orgId) headers[ACTING_ORG_HEADER] = orgId
   if (init.body !== undefined) headers['content-type'] = 'application/json'
-  const res = await fetch(`${statelegBase()}/api/service/follows${path}`, {
+  const res = await fetch(`${statelegBase()}${servicePath}`, {
     method: init.method ?? 'GET',
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
     signal: init.signal,
     cache: 'no-store',
+    // Never follow a redirect with the service secret attached.
+    redirect: 'error',
   })
   const text = await res.text().catch(() => '')
   let parsed: unknown = null
@@ -189,15 +214,21 @@ export async function followsFetch<T>(
     parsed = null
   }
   if (!res.ok) {
-    const body = parsed as { code?: unknown; detail?: unknown } | null
+    const body = parsed as { code?: unknown; detail?: unknown; message?: unknown } | null
     // The org's administrator turned AI connectors off (SG-59). platform-api
     // names it as a top-level `code`, or inside FastAPI's `detail` object.
     if (res.status === 403 && (isAiConnectorsBlocked(body) || isAiConnectorsBlocked(body?.detail))) {
       throw new FollowsApiError(403, AI_CONNECTORS_BLOCKED_CODE, AI_CONNECTORS_BLOCKED_DESCRIPTION)
     }
-    const detail = typeof body?.detail === 'string' ? body.detail : null
-    const code = typeof body?.code === 'string' ? body.code : detail
-    throw new FollowsApiError(res.status, code, failureSentence(res.status, detail))
+    // A refusal with its own sentence (alert policy: invalid_policy, rule_locked_by_org, stale).
+    // Upstream text is bounded before it reaches a sentence: the detail loses
+    // control characters and is cut short, and a code must look like a code.
+    const own = typeof body?.message === 'string' ? body.message : null
+    const detailObj = body?.detail && typeof body.detail === 'object' ? (body.detail as { code?: unknown; message?: unknown }) : null
+    const rawDetail = typeof body?.detail === 'string' ? body.detail : (typeof detailObj?.message === 'string' ? detailObj.message : own)
+    const detail = safeErrorDetail(rawDetail)
+    const code = safeErrorCode(typeof body?.code === 'string' ? body.code : (typeof detailObj?.code === 'string' ? detailObj.code : rawDetail))
+    throw new FollowsApiError(res.status, code, failureSentence(res.status, detail, surface))
   }
   return parsed as T
 }

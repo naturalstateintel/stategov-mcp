@@ -64,6 +64,9 @@ describe('frozen taxonomies', () => {
       'local_body',
       'local_meeting',
       'local_item',
+      // Server 3.7.0: the caller's own settings (alert policy, a watch list's
+      // alert setting, the after-meeting clip digest).
+      'account_setting',
     ])
   })
 

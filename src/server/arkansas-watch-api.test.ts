@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  getFiler,
   pickCandidateFiler,
+  searchEntityGroups,
+  searchFilers,
   rollupByYear,
   stripNameSuffix,
   type WatchFilerSummary,
@@ -176,5 +179,56 @@ describe('rollupByYear', () => {
       { year: 2023, total: 5 },
       { year: 2024, total: 12.5 },
     ])
+  })
+})
+
+describe('arkansas-watch HTTP error classification', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('surfaces Railway edge 404 fallback as 503 unavailable on searchFilers', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ status: 'error', code: 404, message: 'Application not found' }),
+          { status: 404, headers: { 'content-type': 'application/json', 'x-railway-fallback': 'true' } },
+        ),
+      ),
+    )
+    await expect(searchFilers('huck')).rejects.toThrow(/→ 503: campaign-finance disclosure API unavailable/)
+  })
+
+  it('surfaces poisoned mirror 404 on collection search endpoints as 503 unavailable', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ detail: 'Not in Arkansas Watch' }), {
+            status: 404,
+            headers: { 'content-type': 'application/json' },
+          }),
+      ),
+    )
+    await expect(searchFilers('smith')).rejects.toThrow(/→ 503: campaign-finance disclosure API unavailable/)
+    await expect(searchEntityGroups('acme')).rejects.toThrow(/→ 503: campaign-finance disclosure API unavailable/)
+  })
+
+  it('preserves genuine single-record 404 on getFiler while catching Railway fallback 404', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Not in Arkansas Watch' }), { status: 404 }),
+      ).mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: 'error', code: 404, message: 'Application not found' }),
+          { status: 404, headers: { 'x-railway-fallback': 'true' } },
+        ),
+      ),
+    )
+    await expect(getFiler(999999)).rejects.toThrow(/→ 404:/)
+    await expect(getFiler(999999)).rejects.toThrow(/→ 503: campaign-finance disclosure API unavailable/)
   })
 })

@@ -20,6 +20,7 @@ describe('MCP_SCOPES taxonomy (AD-7)', () => {
       'money',
       'amendments',
       'firm',
+      'clips',
     ])
   })
 

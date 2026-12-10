@@ -488,7 +488,7 @@ export function contextFromRequest(
           errorCode: decision.code,
         }).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err)
-          console.error(`[stateleg-mcp] rate-limit rejection metering failed:`, msg)
+          console.error(`[stateleg-mcp] rate-limit rejection metering failed:`, redactSensitiveText(msg, mcpPath()))
         })
       }
       return decision
@@ -821,26 +821,43 @@ async function handleMcpPost(
   await transport.handleRequest(req, res)
 }
 
+export const URL_CREDENTIAL_HINT =
+  'Pass API key in Authorization: Bearer header, not URL path'
+
 /**
- * URL-carried credential, for MCP clients that cannot set request headers
- * (claude.ai and Claude Desktop custom connectors take only a URL). Two forms:
+ * Scrub API keys, bearer headers, query keys, and `/mcp/<segment>` path values
+ * before writing any diagnostic line to stderr/stdout.
+ */
+export function redactSensitiveText(
+  input: string,
+  routePath: string = DEFAULT_MCP_PATH,
+): string {
+  const normalized = routePath.replace(/\/+$/, '') || DEFAULT_MCP_PATH
+  const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const pathSegRe = new RegExp(`(${escaped}/)[^/?#\\s\x27"` + "`" + "]+", "gi")
+  return input
+    .replace(/\bsg_(live|test|oauth)_[A-Za-z0-9_-]+/g, 'sg_$1_[REDACTED]')
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, '$1[REDACTED]')
+    .replace(/([?&]key=)[^&\s#'"]+/gi, '$1[REDACTED]')
+    .replace(pathSegRe, '$1[REDACTED]')
+}
+
+/**
+ * Match the MCP endpoint path and flag any credential carried in the URL path
+ * (`/mcp/<key>`) or query string (`?key=<key>`).
  *
- *   POST {path}/<credential>      preferred: the connector URL is self-contained
- *   POST {path}?key=<credential>
- *
- * It is the SAME credential, checked by the SAME hashed lookup as
- * `Authorization: Bearer`; this only moves where it is read from. When a
- * Bearer header is present it wins and the URL is ignored. Nothing here logs
- * the path or the query: the only request log line in this module prints an
- * error message, never `req.url`.
+ * URL-carried credentials leak into edge/proxy access logs, so callers passing
+ * one are routed here only to receive a deterministic 401 instructing them to
+ * send `Authorization: Bearer <token>` instead.
  *
  * Returns `null` when the request is not for the MCP route at all (so it can
- * 404), otherwise `{ urlCredential }` (null when the URL carries none).
+ * 404).
  */
 export function matchMcpRoute(
   url: URL,
   path: string,
-): { urlCredential: string | null } | null {
+): { urlCredential: string | null; hasUrlCredential: boolean } | null {
+  let hasPathSegment = false
   let fromPath: string | null = null
   if (url.pathname !== path) {
     const prefix = `${path}/`
@@ -848,17 +865,21 @@ export function matchMcpRoute(
     const rest = url.pathname.slice(prefix.length)
     // Exactly one non-empty segment: `/mcp/<key>`. Anything deeper is not ours.
     if (!rest || rest.includes('/')) return null
+    hasPathSegment = true
     try {
       fromPath = decodeURIComponent(rest)
     } catch {
-      // Malformed percent-encoding: route it so the caller gets the ordinary
-      // 401, but carry no credential.
-      return { urlCredential: '' }
+      // Malformed percent-encoding: still reject with the clear 401 hint.
+      return { urlCredential: '', hasUrlCredential: true }
     }
   }
   const fromQuery = url.searchParams.get('key')
+  const hasQueryKey = fromQuery !== null && fromQuery.trim().length > 0
   const credential = (fromPath ?? fromQuery ?? '').trim()
-  return { urlCredential: credential || null }
+  return {
+    urlCredential: credential || null,
+    hasUrlCredential: hasPathSegment || hasQueryKey,
+  }
 }
 
 /** The `Authorization` value to authenticate: the header if sent, else the URL credential. */
@@ -989,6 +1010,19 @@ export function createStatelegMcpHandler(
           return
         }
 
+        // Reject credentials placed in the URL path (`/mcp/<key>`) or query
+        // (`?key=<key>`) so secrets are never accepted over proxy-logged URLs.
+        if (route.hasUrlCredential) {
+          const refusal: McpRejection = {
+            ok: false,
+            code: 'unauthenticated',
+            status: mcpErrorStatus('unauthenticated'),
+            body: mcpErrorEnvelope('unauthenticated', { message: URL_CREDENTIAL_HINT }),
+          }
+          await refuseRequest(req, res, refusal, { privateNoStore: true })
+          return
+        }
+
         if (req.method === 'POST') {
           // FIRST pipeline link — ahead of any MCP construction, so no tool is
           // registered and no JSON-RPC method is answered for a caller we
@@ -1001,7 +1035,7 @@ export function createStatelegMcpHandler(
           // `last_used_at` is stamped below, only once the org AI policy has
           // let the call through, so a refused call never reads as a use.
           const auth = await gateAuthenticate(
-            effectiveAuthorization(req.headers.authorization, route.urlCredential),
+            effectiveAuthorization(req.headers.authorization, null),
             { deferLastUsed: true },
           )
           if (!auth.ok) {
@@ -1034,7 +1068,7 @@ export function createStatelegMcpHandler(
         res.end(JSON.stringify({ error: 'method not allowed' }))
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        console.error('[stateleg-mcp] request error:', msg)
+        console.error('[stateleg-mcp] request error:', redactSensitiveText(msg, path))
         if (!res.headersSent) {
           res.writeHead(500, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: 'internal error' }))

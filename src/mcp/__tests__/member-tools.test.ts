@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerStatelegTools, type StatelegToolContext } from '../stateleg-tools'
 import { NO_PERSON_MESSAGE, SPEAKER_CAVEAT, billsSaid, clock, excerpt, parseBillArg } from '../member-tools'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { resetHiddenBillRefsForTesting } from '../../server/stateleg-api'
 
 type Handler = (
   args: Record<string, unknown>,
@@ -574,5 +575,30 @@ describe('suggest_clip_moments', () => {
     const { result, provenance } = body(await call(PERSON, 'suggest_clip_moments', { hearing_id: 'nope' }))
     expect(result.available).toBe(false)
     expect(provenance[0]).toMatchObject({ provenance_status: 'unavailable', locator: null })
+  })
+})
+
+/* ── Security review (W106C) P1 #2: operator-hidden bills ─────────────────── */
+
+describe('watch list bill checks treat an operator-hidden bill as unknown (W106C)', () => {
+  beforeEach(() => {
+    resetHiddenBillRefsForTesting()
+    route('GET', /^https:\/\/platform\.test\/api\/bills\/hidden$/, () => ({ json: { refs: ['2027R:HB0002'] } }))
+  })
+
+  it('create_watch_list leaves a hidden bill off with the unknown-bill reason, and writes nothing about it', async () => {
+    followsRoutes()
+    billRoutes()
+    const { result } = body(
+      await call(PERSON, 'create_watch_list', { list_name: 'Hidden check', goal: 'Test', bills: ['HB1001', 'HB2', 'SB99'] }),
+    )
+    expect(writes).toHaveLength(1)
+    expect(writes[0].body.items).toEqual([{ type: 'bill', bill: 'HB1001', session_code: '2027R', jurisdiction: 'AR' }])
+    expect(JSON.stringify(writes[0].body)).not.toContain('HB2')
+    const notAdded = Object.fromEntries(result.not_added.map((n: any) => [n.bill, n.reason]))
+    expect(Object.keys(notAdded).sort()).toEqual(['HB2', 'SB99'])
+    expect(notAdded.HB2).toBe('StateGov has no HB2.')
+    expect(notAdded.SB99).toBe('StateGov has no SB99.')
+    expect(JSON.stringify(result)).not.toContain('Title of HB2')
   })
 })

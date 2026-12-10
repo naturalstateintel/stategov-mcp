@@ -33,7 +33,7 @@ const DEFAULT_MODEL = 'grok-4.7'
 const REQUEST_TIMEOUT_MS = 180_000
 const MAX_QUERY_CHARS = 2000
 
-/** Every tool on stategov-mcp server 3.6.0 (src/mcp/*-tools.ts, pulse-tool.ts, workflow-tools.ts). */
+/** Every tool on stategov-mcp server 3.7.0 (src/mcp/*-tools.ts, pulse-tool.ts, workflow-tools.ts). */
 const KNOWN_TOOLS = new Set([
   'search_bills', 'get_bill', 'get_bill_votes', 'get_bill_version_diff', 'get_bill_statutory_context',
   'resolve_legislator', 'get_legislator_sponsored_bills', 'get_legislator_votes', 'get_legislator_quotes',
@@ -48,7 +48,9 @@ const KNOWN_TOOLS = new Set([
   'get_watched_agenda', 'get_watchlist_amendments',
   'whip_list_counts', 'whip_get_count', 'whip_create_count', 'whip_record_position', 'whip_add_note',
   'whip_assign_legislator', 'clip_search_moments', 'clip_member_moments', 'clip_list_my_clips',
-  'clip_get', 'clip_create',
+  'clip_get', 'clip_create', 'clip_moments_mine', 'clip_moment_verdict', 'clip_moments_settings',
+  'clip_list', 'clip_download_url', 'clip_delete', 'clip_publish',
+  'alerts_settings_get', 'alerts_settings_update',
   'square_search', 'square_list_governments', 'square_get_body', 'square_get_meeting', 'square_get_item',
 ])
 
@@ -60,6 +62,8 @@ const NOT_FOR_PUBLIC_BOTS = new Set([
   'get_watched_agenda', 'get_watchlist_amendments',
   'whip_list_counts', 'whip_get_count', 'clip_list_my_clips', 'clip_get',
   'clip_search_moments', 'clip_member_moments', 'suggest_clip_moments',
+  'clip_moments_mine', 'clip_moment_verdict', 'clip_moments_settings', 'clip_list', 'clip_download_url',
+  'clip_delete', 'clip_publish', 'alerts_settings_get', 'alerts_settings_update',
   'get_legislator_quotes',
 ])
 

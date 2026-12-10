@@ -31,7 +31,10 @@ import { z } from 'zod'
 
 import type { BillDiffUnavailableReason } from '../server/stateleg-api'
 import {
-  getBill,
+  INVALID_BILL_REF_MESSAGE,
+  billDiffPath,
+  billIsHidden,
+  billPath,
   getBillDiff,
   getBillVotes,
   getCommitteeAgendaChanges,
@@ -39,9 +42,10 @@ import {
   getHearing,
   getLegislator,
   getLegislatorVotes,
+  hiddenBillRefs,
   isAvailableBillDiff,
+  isBillRef,
   listAnomalies,
-  listBills,
   listHearings,
   listLegislators,
   resolveCommitteeAlias,
@@ -130,9 +134,11 @@ import type {
 } from '../server/stateleg-media-api';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { FIRM_TOOL_DEFS, stripInternal } from './firm-tools'
+import { ALERT_TOOL_DEFS } from './alert-tools'
 import { MEMBER_TOOL_DEFS } from './member-tools'
 import { PULSE_TOOL_DEF } from './pulse-tool'
 import { WORKFLOW_TOOL_DEFS } from './workflow-tools'
+import { getVisibleBill, listVisibleBills, readVisibleBillRoute } from './bill-visibility'
 
 /**
  * The MCP SERVER's own version, advertised on `initialize`. Independent of the
@@ -196,7 +202,7 @@ import { WORKFLOW_TOOL_DEFS } from './workflow-tools'
  *
  * 3.1.0 is the MINOR bump for the firm workspace and The Square
  * (`firm-tools.ts`): fourteen tools join under a new Builder-only `firm` scope
- * (The Whip, The Clip) and `commodity` (The Square's public local government
+ * (StateGov Count, StateGov Clips) and `commodity` (The Square's public local government
  * records). The provenance taxonomy grows by six source types (`whip_count`,
  * `whip_note`, `clip`, `local_body`, `local_meeting`, `local_item`) and two
  * substrate systems (`whip`, `clip`), which a client validating against a pinned
@@ -244,7 +250,21 @@ import { WORKFLOW_TOOL_DEFS } from './workflow-tools'
  * whose data it reads before any read, so no tier reaches anything new. Four
  * built-in prompts join them. Nothing an existing tool returns changed.
  */
-export const SERVER_INFO = { name: 'stateleg', version: '3.6.0' } as const
+/*
+ * 3.7.0 is the MINOR for creative clipping and alert settings (W106C):
+ *   - The five `clip_*` tools move from `firm` to a new `clips` scope (Pro and
+ *     up through `builder`, so no Builder caller loses anything), and work for
+ *     a solo Pro person with no firm through clip-api's personal service actor.
+ *   - `clip_moments_mine`, `clip_moment_verdict`, `clip_moments_settings`,
+ *     `clip_download_url`, `clip_list`, `clip_delete` and `clip_publish` join;
+ *     `clip_create` gains 4x5, caption styles (bold, l3, clean, off), every
+ *     theme, nameplate and speaker_name, caption word edits, zoom and pan; and
+ *     `clip_get` returns a 15-minute signed `download_url`.
+ *   - `alerts_settings_get` and `alerts_settings_update` (`firm`, the person's
+ *     own settings, `alert-tools.ts`).
+ *   - `search_bills` and `get_bill` never surface a bill an operator hid.
+ */
+export const SERVER_INFO = { name: 'stateleg', version: '3.7.0' } as const
 
 /**
  * Server-level `instructions` (MCP `ServerOptions`), read by the calling model
@@ -273,7 +293,7 @@ export const SERVER_INSTRUCTIONS =
   'reading such a field — the object itself is truthy, so a plain truth test ' +
   'would read "unknown" as a value — and repeat the reason rather than ' +
   'answering as if the field were false, empty or zero. A few tools CHANGE ' +
-  'data: the firm\'s shared data in The Whip or The Clip, or the person\'s own ' +
+  'data: the firm\'s shared data in StateGov Count or StateGov Clips, or the person\'s own ' +
   'watch lists and follows; each says so first in its description. Call one ' +
   'only when the person asked for that exact change.'
 
@@ -1876,6 +1896,24 @@ async function firmRecentChanges(
   }
 }
 
+/* ── Operator-hidden bills (stateleg-v2 W106E) ─────────────────────────────
+ * The helpers live in `bill-visibility.ts` (shared with the workflow and
+ * member tools); re-exported here for existing importers. */
+export { getVisibleBill, listVisibleBills } from './bill-visibility'
+
+/**
+ * A bill id argument: a measure number ("HB1001") or a bill UUID. Anything
+ * else (`.`, `..`, a sibling route name like `hidden`) is refused by the
+ * schema; `billPath` checks again before any request.
+ */
+const billIdArg = () =>
+  z
+    .string()
+    .trim()
+    .max(64)
+    .refine(isBillRef, { message: INVALID_BILL_REF_MESSAGE })
+    .describe('Measure number like "HB1001" or the bill UUID')
+
 export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
   /* ── Bills ─────────────────────────────────────────────────────────────── */
   {
@@ -1896,7 +1934,7 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       limit: intRange(1, 200, 'Max results (default 50)'),
     },
     run: (a, signal) =>
-      listBills(
+      listVisibleBills(
         {
           q: a.q as string | undefined,
           session_code: a.session_code as string | undefined,
@@ -1919,11 +1957,11 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       'the ArkLeg bill + amendment PDF urls for citation. Accepts a measure number ' +
       '("HB1001", optionally with session_code) or the bill UUID.',
     inputSchema: {
-      bill_id: z.string().describe('Measure number like "HB1001" or the bill UUID'),
+      bill_id: billIdArg(),
       session_code: z.string().optional().describe("ArkLeg session code, e.g. '2025R'"),
     },
     run: (a, signal) =>
-      getBill(a.bill_id as string, a.session_code as string | undefined, signal),
+      getVisibleBill(a.bill_id as string, a.session_code as string | undefined, signal),
     // One entry for the measure. The amendment PDFs on the payload are not
     // separate source records here — the bill IS what was asked for, and
     // `source_type: 'amendment'` belongs to story 3.3, not to this contract.
@@ -1944,11 +1982,22 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       '"abstain". Each vote carries the ArkLeg source_url for citation. Return raw counts ' +
       'and positions; do not editorialize.',
     inputSchema: {
-      bill_id: z.string().describe('Measure number like "HB1001" or the bill UUID'),
+      bill_id: billIdArg(),
       session_code: z.string().optional(),
     },
-    run: (a, signal) =>
-      getBillVotes(a.bill_id as string, a.session_code as string | undefined, signal),
+    // Gated on the bill record: a hidden bill's roll calls are refused with
+    // this route's own 404, whether it was named by number or UUID.
+    run: (a, signal) => {
+      const billId = a.bill_id as string
+      const sessionCode = a.session_code as string | undefined
+      return readVisibleBillRoute(
+        billId,
+        billPath(billId, '/votes', sessionCode),
+        () => getBillVotes(billId, sessionCode, signal),
+        sessionCode,
+        signal,
+      )
+    },
     provenance: (data) => voteEntries('get_bill_votes', recordsAt(data, 'votes')),
   },
   {
@@ -1978,7 +2027,7 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       'Requires the paid `amendments` scope: a free credential gets scope_not_in_tier, ' +
       'which is a billing answer and not worth retrying.',
     inputSchema: {
-      bill_id: z.string().describe('Measure number like "HB1001" or the bill UUID'),
+      bill_id: billIdArg(),
       // NOT `intRange`, which is optional-only — both doc ids are REQUIRED. The
       // bound is OURS, not the substrate's (it accepts any int64 and answers an
       // unknown-but-plausible id with the honest `version_not_found`): a doc id
@@ -2008,7 +2057,15 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       // thrown substrate error into a fabricated `available: false` would tell
       // the caller "we cannot diff these versions" when the truth is "we never
       // reached the substrate", which are different facts.
-      const diff = await getBillDiff(billId, fromDoc, toDoc, sessionCode, signal)
+      // Gated on the bill record like get_bill_votes: a hidden bill gets this
+      // route's own 404.
+      const diff = await readVisibleBillRoute(
+        billId,
+        billDiffPath(billId, fromDoc, toDoc, sessionCode),
+        () => getBillDiff(billId, fromDoc, toDoc, sessionCode, signal),
+        sessionCode,
+        signal,
+      )
       // The arguments are echoed so a client holding only the result can tell
       // which pair it describes — the substrate's envelope does not repeat the
       // measure number. They are ECHO ONLY: nothing downstream cites them.
@@ -2232,11 +2289,13 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       session_code: z.string().optional(),
     },
     run: async (a, signal) => {
-      const detail = await getLegislator(a.legislator_id as string, signal)
+      const [detail, hidden] = await Promise.all([getLegislator(a.legislator_id as string, signal), hiddenBillRefs(signal)])
       const sessionCode = a.session_code as string | undefined
+      // Operator-hidden bills (W106E) never reach the list or the count.
+      const visible = (Array.isArray(detail.bills) ? detail.bills : []).filter((b) => !billIsHidden(b, hidden))
       const bills = sessionCode
-        ? detail.bills.filter((b) => b.session_code === sessionCode)
-        : detail.bills
+        ? visible.filter((b) => b.session_code === sessionCode)
+        : visible
       return {
         legislator_id: detail.id,
         full_name: detail.full_name,
@@ -2277,15 +2336,24 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       session_code: z.string().optional(),
       limit: intRange(1, 500, 'Max votes (default 200)'),
     },
-    run: (a, signal) =>
-      getLegislatorVotes(
-        a.legislator_id as string,
-        {
-          session_code: a.session_code as string | undefined,
-          limit: a.limit as number | undefined,
-        },
-        signal,
-      ),
+    run: async (a, signal) => {
+      const [res, hidden] = await Promise.all([
+        getLegislatorVotes(
+          a.legislator_id as string,
+          {
+            session_code: a.session_code as string | undefined,
+            limit: a.limit as number | undefined,
+          },
+          signal,
+        ),
+        hiddenBillRefs(signal),
+      ])
+      // Roll calls on an operator-hidden bill (W106E) are left out.
+      const rows = Array.isArray(res?.votes) ? res.votes : null
+      if (!rows) return res
+      const votes = rows.filter((v) => !billIsHidden({ bill_id: v.bill_id, session_code: v.session_code, title: v.bill_title }, hidden))
+      return votes.length === rows.length ? res : { ...res, votes }
+    },
     provenance: (data) => voteEntries('get_legislator_votes', recordsAt(data, 'votes')),
   },
   {
@@ -4071,7 +4139,7 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
     provenance: (data) => moneyDonorSubject('get_money_donor', data),
   },
 
-  /* ── The Whip, The Clip, The Square (server 3.1.0, firm-tools.ts) ──────── */
+  /* ── StateGov Count, StateGov Clips (clip-tools.ts), The Square (firm-tools.ts) */
   ...FIRM_TOOL_DEFS,
 
   /* ── A member's own lists, follows and meetings (server 3.3.0, member-tools.ts) */
@@ -4082,6 +4150,9 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
 
   /* ── Watched agenda, watched amendments, statutory context (server 3.6.0, workflow-tools.ts) */
   ...WORKFLOW_TOOL_DEFS,
+
+  /* ── A person's own alert settings (server 3.7.0, alert-tools.ts) */
+  ...ALERT_TOOL_DEFS,
 ]
 
 /**

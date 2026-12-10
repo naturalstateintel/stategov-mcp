@@ -27,7 +27,8 @@
  */
 import { z } from 'zod'
 
-import { getBill, getHearing, listHearings, resolveCommitteeAlias, type HearingDetail, type HearingSummary } from '../server/stateleg-api'
+import { getHearing, listHearings, resolveCommitteeAlias, type HearingDetail, type HearingSummary } from '../server/stateleg-api'
+import { getVisibleBill } from './bill-visibility'
 import {
   getHearingMoments,
   isLikelyNonOfficialHearing,
@@ -184,7 +185,8 @@ async function resolveBills(
     }
     const wanted = parsed.session ?? sessionArg?.trim().toUpperCase() ?? null
     try {
-      const detail = (await getBill(parsed.measure, wanted ?? undefined, signal, 'AR')) as unknown as Record<string, unknown>
+      // An operator-hidden bill (W106E) is missed exactly like an unknown one.
+      const detail = (await getVisibleBill(parsed.measure, wanted ?? undefined, signal, 'AR')) as unknown as Record<string, unknown>
       const session = (typeof detail.session_code === 'string' && detail.session_code) || wanted
       if (!session) {
         missed.push({ bill: raw, reason: 'StateGov could not tell which session that bill is in. Add the session, like 2025R:HB1001.' })
