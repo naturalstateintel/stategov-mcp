@@ -27,7 +27,9 @@
  * RAW cited facts and never rank, score, or characterize a member's record.
  */
 
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { intentField, registerFeedback, resultSignal, type FeedbackSink, type Quality } from './quality'
 
 import type { BillDiffUnavailableReason } from '../server/stateleg-api'
 import {
@@ -264,7 +266,7 @@ import { getVisibleBill, listVisibleBills, readVisibleBillRoute } from './bill-v
  *     own settings, `alert-tools.ts`).
  *   - `search_bills` and `get_bill` never surface a bill an operator hid.
  */
-export const SERVER_INFO = { name: 'stateleg', version: '3.7.0' } as const
+export const SERVER_INFO = { name: 'stateleg', version: '3.8.0' } as const
 
 /**
  * Server-level `instructions` (MCP `ServerOptions`), read by the calling model
@@ -370,8 +372,9 @@ export interface StatelegToolContext {
    * authenticated tool call.
    */
   onCallSettled?: (
-    info: { tool: string; scope: McpScope } & McpSettledOutcome,
+    info: { tool: string; scope: McpScope; quality?: Quality } & McpSettledOutcome,
   ) => void | Promise<void>
+  onFeedback?: FeedbackSink
 }
 
 /**
@@ -4405,13 +4408,15 @@ export function registerStatelegTools(
   // could not fire — registering from one set while the gate reads another is
   // only possible if that single source is split, which the freeze prevents.
   // If a future change lets callers pass their own defs, the guard comes back.
+  if (ctx.onFeedback && tierAllowsScope(ctx.tier, 'commodity')) registerFeedback(server, ctx.onFeedback)
   for (const def of TOOL_DEFS) {
+    const track = Boolean(ctx.onFeedback) && !def.writes
     server.registerTool(
       def.name,
       {
         title: def.title,
         description: def.description,
-        inputSchema: def.inputSchema,
+        inputSchema: track ? { ...def.inputSchema, intent: intentField } : def.inputSchema,
         annotations: def.writes
           ? { readOnlyHint: false, destructiveHint: Boolean(def.destructive), openWorldHint: true }
           : { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -4483,10 +4488,10 @@ export function registerStatelegTools(
         // reason: metering must never change an outcome, so a throwing sink is
         // logged and dropped and a hanging one (a stalled DB connection) costs
         // a log line rather than the answer the caller already earned.
-        const meter = async (outcome: McpSettledOutcome): Promise<void> => {
+        const meter = async (outcome: McpSettledOutcome, quality?: Quality): Promise<void> => {
           try {
             await withMeteringTimeout(
-              ctx.onCallSettled?.({ tool: def.name, scope: def.scope, ...outcome }),
+              ctx.onCallSettled?.({ tool: def.name, scope: def.scope, ...outcome, ...(quality && { quality }) }),
               def.name,
               'call',
             )
@@ -4508,11 +4513,16 @@ export function registerStatelegTools(
         // a tool failure like any other — one rejection, one usage row — and
         // never a half-cited success. This is the single choke point where the
         // envelope is applied; no `def.run` shapes its own.
+        const started = performance.now()
+        const id = track ? randomUUID() : undefined
+        const { intent, ...input } = (args ?? {}) as Record<string, unknown>
+        let separateId = false
+        let signal: Quality['signal'] = 'failed'
         let text: string
         let failed = false
         try {
           const data = await def.run(
-            (args ?? {}) as Record<string, unknown>,
+            input,
             extra?.signal,
             ctx,
           )
@@ -4523,10 +4533,18 @@ export function registerStatelegTools(
           // empty substrate body) would ship `{"provenance":[…]}` with no
           // `result` key at all — a client reading `payload.result` would see
           // the envelope contract broken on exactly the responses it documents.
-          text = JSON.stringify({ result: stripInternal(data) ?? null, provenance }, null, 2)
+          const value = stripInternal(data) ?? null
+          const result = id && value && typeof value === 'object' && !Array.isArray(value)
+            ? { ...value, feedback_id: id } : value
+          text = JSON.stringify({ result, provenance }, null, 2)
+          if (id) {
+            separateId = result === value
+            signal = resultSignal(def.name, value)
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           text = `Tool "${def.name}" failed: ${msg}`
+          if (id) text += '\nfeedback_id: ' + id
           failed = true
         }
         // `service_unavailable` is the only honest member of the closed code
@@ -4536,10 +4554,14 @@ export function registerStatelegTools(
         // exist lands here too — because the set has no caller-fault member
         // yet; splitting it is the Epic 3 envelope work. The caller-facing text
         // is deliberately unchanged either way.
-        await meter(failed ? { outcome: 'rejected', errorCode: 'service_unavailable' } : { outcome: 'ok' })
-        return failed
-          ? { content: [{ type: 'text', text }], isError: true }
-          : { content: [{ type: 'text', text }] }
+        const quality = id ? {
+          id, signal, intent: intent as Quality['intent'], runtimeMs: Math.round(performance.now() - started),
+        } : undefined
+        await meter(failed ? { outcome: 'rejected', errorCode: 'service_unavailable' } : { outcome: 'ok' }, quality)
+        // Preserve the existing first JSON block even for bare arrays.
+        const content = [{ type: 'text' as const, text }]
+        if (separateId) content.push({ type: 'text', text: 'feedback_id: ' + id })
+        return failed ? { content, isError: true } : { content }
       },
     )
   }

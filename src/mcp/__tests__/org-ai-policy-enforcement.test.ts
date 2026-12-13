@@ -49,6 +49,7 @@ let db: TestDb
 
 let principal: McpPrincipal
 let serviceCalls: Array<string> = []
+let reports: Record<string, any>[] = []
 let platformCalls: Array<{ path: string; token: string | undefined }> = []
 let platformHeaders: IncomingMessage['headers'][] = []
 let policy: Record<string, PolicyAnswer> = {}
@@ -76,11 +77,16 @@ beforeAll(async () => {
   mcp = createServer(createStatelegMcpHandler({ path: '/mcp', port: 0 }))
   service = createServer((req, res) => {
     void (async () => {
-      await drain(req)
+      if (req.url === '/v1/mcp/feedback' || req.url === '/v1/mcp/usage') {
+        let body = ''
+        for await (const chunk of req) body += chunk
+        reports.push(JSON.parse(body))
+      } else await drain(req)
       serviceCalls.push(req.url ?? '')
       res.writeHead(200, { 'content-type': 'application/json' })
       if (req.url === '/v1/mcp/authenticate') res.end(JSON.stringify({ ok: true, principal, ...authExtra }))
       else if (req.url === '/v1/mcp/consume') res.end(JSON.stringify({ allowed: true }))
+      else if (req.url === '/v1/mcp/feedback') res.end(JSON.stringify({ recorded: true }))
       else res.end('{}')
     })()
   })
@@ -100,6 +106,10 @@ beforeAll(async () => {
       }
       res.writeHead(answer.status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
       res.end(JSON.stringify(answer.body))
+      return
+    }
+    if (path.startsWith('/api/bills/HB9876')) {
+      res.writeHead(503).end()
       return
     }
     // Any substrate read a tool makes.
@@ -124,6 +134,7 @@ beforeEach(async () => {
   db = await createTestDb()
   setDbForTesting(db)
   serviceCalls = []
+  reports = []
   platformCalls = []
   platformHeaders = []
   policy = {}
@@ -630,4 +641,48 @@ describe('refused request bodies over a raw socket', () => {
     // Still open half a second after the refusal: keep-alive was honoured.
     expect(res.closed).toBe(false)
   }, 20_000)
+})
+
+describe('hosted feedback over Streamable HTTP', () => {
+  function result(text: string) {
+    const data = text.split('\n').find(line => line.startsWith('data:'))?.slice(5) ?? text
+    return JSON.parse(data).result
+  }
+
+  it('advertises intent on reads, keeps queries private and reports once outside the quota path', async () => {
+    const list = result((await post(rpc('tools/list'))).text).tools
+    expect(list.find((tool: any) => tool.name === 'send_feedback').annotations.readOnlyHint).toBe(false)
+    for (const tool of list) {
+      expect('intent' in tool.inputSchema.properties).toBe(tool.annotations.readOnlyHint)
+      expect(tool.inputSchema.required ?? []).not.toContain('intent')
+    }
+    const search = await post(rpc('tools/call', { name: 'search_bills', arguments: { q: 'private-search', intent: 'discover' } }))
+    const { feedback_id } = JSON.parse(result(search.text).content[0].text).result
+    expect(feedback_id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(reports[0].quality).toEqual({ id: feedback_id, signal: 'empty', intent: 'discover', runtimeMs: expect.any(Number) })
+    expect(JSON.stringify(toolCalls())).not.toContain('discover')
+    const payload = { feedback_id, issue: 'missing_capability', impact: 'workaround', need: 'topic_search' }
+    const call = rpc('tools/call', { name: 'send_feedback', arguments: { ...payload, credentialId: randomUUID(), note: 'private-note' } })
+    const response = result((await post(call)).text)
+    expect(JSON.parse(response.content[0].text)).toEqual({ result: { recorded: true }, provenance: [] })
+    expect(reports[1]).toEqual({ ...payload, credentialId: principal.credentialId, subscriptionId: principal.subscriptionId })
+    expect(JSON.stringify(reports)).not.toContain('private-')
+    expect(serviceCalls.filter(path => path.endsWith('/consume'))).toHaveLength(1)
+    expect(serviceCalls.filter(path => path.endsWith('/usage'))).toHaveLength(1)
+    policy['org:' + ORG_ID] = blocked('org:' + ORG_ID)
+    expectBlocked(await post(call))
+    expect(reports).toHaveLength(2)
+  })
+
+  it('rejects free text and distinguishes missing data from an execution failure', async () => {
+    const invalid = await post(rpc('tools/call', { name: 'search_bills', arguments: { intent: 'private-note' } }))
+    expect(invalid.text).toContain('intent')
+    expect(reports).toHaveLength(0)
+    const unavailable = await post(rpc('tools/call', { name: 'get_legislator_quotes', arguments: { legislator_id: '123' } }))
+    expect(unavailable.text).toContain('feedback_id')
+    expect(reports[0]).toMatchObject({ outcome: 'ok', quality: { signal: 'unavailable' } })
+    const failure = await post(rpc('tools/call', { name: 'get_bill', arguments: { bill_id: 'HB9876' } }))
+    expect(failure.text).toContain('feedback_id')
+    expect(reports[1]).toMatchObject({ outcome: 'rejected', quality: { signal: 'failed' } })
+  })
 })

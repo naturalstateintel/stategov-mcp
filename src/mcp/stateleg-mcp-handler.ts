@@ -46,6 +46,7 @@ import {
 } from '../server/org-ai-policy.js'
 import {
   aiConnectorsBlockedAuth,
+  callEntitlementsService,
   entitlementsMode,
   gateAuthenticate,
   gateConsume,
@@ -54,6 +55,7 @@ import {
   probeEntitlementsService,
 } from './entitlements-gate'
 import { handleOAuthRequest, isOAuthPath, oauthEnabled } from './oauth'
+import { feedbackInstructions } from './quality'
 import { registerStatelegPrompts } from './prompts'
 import {
   SERVER_INFO,
@@ -446,6 +448,15 @@ export function contextFromRequest(
     clerkOrgId: principal.clerkOrgId ?? undefined,
     clerkUserId: principal.clerkUserId ?? undefined,
     tier: principal.tier,
+    onFeedback: entitlementsMode() === 'entitlements' ? async (report) => {
+      const response = await callEntitlementsService('POST', '/v1/mcp/feedback', {
+        ...report, credentialId: principal.credentialId, subscriptionId: principal.subscriptionId,
+      })
+      const data = response?.body
+      if (response?.status !== 200 || !data || typeof data !== 'object' ||
+          !('recorded' in data) || typeof data.recorded !== 'boolean') throw new Error('Feedback unavailable')
+      return data.recorded
+    } : undefined,
     // The transport is the only layer that knows both the principal and the
     // DB, so the rejection's usage row (AD-8) is written from here.
     onScopeRejected: ({ tool, scope }) =>
@@ -529,7 +540,7 @@ function buildServer(ctx: StatelegToolContext): McpServer {
   // stated in ONE place the calling model reads before any tool description,
   // instead of being restated (and drifting) across every tool description.
   const server = new McpServer(SERVER_INFO, {
-    instructions: SERVER_INSTRUCTIONS,
+    instructions: SERVER_INSTRUCTIONS + (ctx.onFeedback ? feedbackInstructions : ''),
     maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
   })
   registerStatelegTools(server, ctx)

@@ -41,6 +41,7 @@ import type {
   McpRateLimitDecision,
   McpRateLimitInput,
 } from '../server/mcp-commerce/rate-limit.js'
+import type { Quality } from './quality.js'
 import type { McpUsageEntry } from '../server/mcp-commerce/usage.js'
 
 export type EntitlementsMode = 'legacy' | 'shadow' | 'entitlements'
@@ -483,7 +484,7 @@ export async function gateConsume(
 }
 
 /** Meter one call. Resolves even when the write fails, like `recordMcpUsage`. */
-export async function gateUsage(entry: McpUsageEntry): Promise<void> {
+export async function gateUsage(entry: McpUsageEntry & { quality?: Quality }): Promise<void> {
   if (entitlementsMode() !== 'entitlements') {
     await recordMcpUsage(entry)
     return

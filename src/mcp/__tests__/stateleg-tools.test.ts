@@ -1002,7 +1002,8 @@ describe('tool registry', () => {
     // statutory-context tools and four built-in prompts.
     // 3.7.0 is the MINOR for creative clipping (the `clips` scope, solo Pro
     // clips, signed downloads), alert settings and hidden-bill filtering.
-    expect(SERVER_INFO.version).toBe('3.7.0')
+    // 3.8.0 adds hosted research diagnostics and send_feedback.
+    expect(SERVER_INFO.version).toBe('3.8.0')
     expect(SERVER_INFO.version.startsWith('1.')).toBe(false)
     expect(SERVER_INFO.version.startsWith('2.')).toBe(false)
   })
