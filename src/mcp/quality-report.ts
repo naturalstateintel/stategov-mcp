@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { impacts, intents, issues, needs, signals } from './quality'
 
 const group = z.object({
+  traffic: z.enum(['publisher', 'staff', 'other']),
   tool: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/), intent: z.enum(intents).nullable(),
   signal: z.enum(signals), issue: z.enum(issues).nullable(), impact: z.enum(impacts).nullable(),
   need: z.enum(needs).nullable(), calls: z.number().int().positive(), subscriptions: z.number().int().positive(),
@@ -13,6 +14,17 @@ const summary = z.object({ start: z.string().datetime(), end: z.string().datetim
 // Distinct subscriptions are meaningful per group only, never add them across groups.
 export function qualityReport(input: unknown) {
   const { start, end, groups } = summary.parse(input)
+  const other = summarize(groups.filter(g => g.traffic === 'other'))
+  const publisher = summarize(groups.filter(g => g.traffic === 'publisher'))
+  const staff = summarize(groups.filter(g => g.traffic === 'staff'))
+  return {
+    start, end, calls: other.calls + publisher.calls + staff.calls,
+    feedback: other.feedback + publisher.feedback + staff.feedback,
+    other, internal: { publisher, staff },
+  }
+}
+
+function summarize(groups: z.infer<typeof group>[]) {
   const impact = { blocked: 5, workaround: 3, minor: 1 }
   const count = (rows: typeof groups) => rows.reduce((n, g) => n + g.calls, 0)
   const reports = groups.filter(g => g.issue).map(g => ({
@@ -21,7 +33,7 @@ export function qualityReport(input: unknown) {
   const observations = groups.filter(g => !g.issue && (g.signal !== 'returned' || g.p95Ms >= 2000))
     .sort((a, b) => b.calls - a.calls || b.p95Ms - a.p95Ms)
   return {
-    start, end, calls: count(groups), feedback: count(reports),
+    calls: count(groups), feedback: count(reports),
     bySignal: Object.fromEntries(signals.map(key => [key, count(groups.filter(g => g.signal === key))])),
     byIntent: Object.fromEntries([...intents, null].map(key => [key ?? 'unspecified', count(groups.filter(g => g.intent === key))])),
     reports, observations,
