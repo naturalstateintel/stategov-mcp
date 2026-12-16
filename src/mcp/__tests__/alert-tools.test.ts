@@ -316,10 +316,10 @@ describe('alerts_settings_update', () => {
     })
   })
 
-  it('is announced as a write that changes the person\'s settings', () => {
+  it('flags resets and overwrites of personal alert settings', () => {
     const def = TOOL_DEFS.find((d) => d.name === 'alerts_settings_update')!
     expect(def.writes).toBe(true)
-    expect(def.destructive).toBeUndefined()
+    expect(def.destructive).toBe(true)
     expect(TOOL_DEFS.find((d) => d.name === 'alerts_settings_get')!.writes).toBeUndefined()
   })
 })

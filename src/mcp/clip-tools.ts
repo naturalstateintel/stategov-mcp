@@ -653,6 +653,7 @@ const discoveryTools: Array<ToolDef> = [
     name: 'clip_moments_settings',
     scope: 'clips',
     writes: true,
+    destructive: true,
     title: 'Read or set my after-meeting moments',
     description:
       'THIS CHANGES A SETTING when digest is given: whether StateGov sends the member their best moments after ' +
@@ -852,6 +853,7 @@ const libraryTools: Array<ToolDef> = [
     name: 'clip_publish',
     scope: 'clips',
     writes: true,
+    destructive: true,
     title: 'Publish or unpublish one of your clips',
     description:
       'THIS CHANGES WHO CAN SEE A CLIP. published true (default) gives a finished clip a PUBLIC watch page anyone ' +

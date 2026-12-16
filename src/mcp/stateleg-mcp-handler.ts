@@ -54,6 +54,7 @@ import {
   gateUsage,
   probeEntitlementsService,
 } from './entitlements-gate'
+import { demoPolicy } from './demo-policy'
 import { handleOAuthRequest, isOAuthPath, oauthEnabled } from './oauth'
 import { feedbackInstructions } from './quality'
 import { registerStatelegPrompts } from './prompts'
@@ -416,6 +417,9 @@ export function contextFromRequest(
   req: IncomingMessage,
   principal: McpPrincipal,
 ): StatelegToolContext {
+  const policy = demoPolicy(principal)
+  if (policy === 'deny') throw new Error('Inconsistent sample workspace identity')
+  const demo = policy === 'restricted'
   const raw = req.headers[TENANT_TOKEN_HEADER]
   const value = Array.isArray(raw) ? raw[0] : raw
   const meToken = typeof value === 'string' && value.trim() ? value.trim() : undefined
@@ -436,7 +440,8 @@ export function contextFromRequest(
   }
   const firmKey = firmKeyFor(principal)
   return {
-    meToken,
+    demo,
+    meToken: demo ? undefined : meToken,
     // The firm whose change feed this credential reads. From the principal
     // only: the subscription's legacy tenant link, else the core's
     // `org:<clerk org id>` owner key for a per-person (OAuth) credential.
@@ -448,7 +453,7 @@ export function contextFromRequest(
     clerkOrgId: principal.clerkOrgId ?? undefined,
     clerkUserId: principal.clerkUserId ?? undefined,
     tier: principal.tier,
-    onFeedback: entitlementsMode() === 'entitlements' ? async (report) => {
+    onFeedback: !demo && entitlementsMode() === 'entitlements' ? async (report) => {
       const response = await callEntitlementsService('POST', '/v1/mcp/feedback', {
         ...report, credentialId: principal.credentialId, subscriptionId: principal.subscriptionId,
       })
@@ -476,7 +481,8 @@ export function contextFromRequest(
       const decision = await gateConsume(
         {
           credentialId: principal.credentialId,
-          tier: principal.tier,
+          // Reuse the bounded UTC rate window without expanding tool scopes.
+          tier: demo ? 'free' : principal.tier,
           scope,
         },
         principal.tokenPrefix,
@@ -1054,6 +1060,10 @@ export function createStatelegMcpHandler(
             // un-consumed large POST can reset the connection, and the caller
             // would see ECONNRESET instead of the 401 that explains the problem.
             await refuseRequest(req, res, auth)
+            return
+          }
+          if (demoPolicy(auth.principal) === 'deny') {
+            await refuseRequest(req, res, aiConnectorsBlockedAuth())
             return
           }
           // Org AI policy (SG-59), before any MCP construction: a refusal here

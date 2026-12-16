@@ -349,6 +349,7 @@ export const ALERT_TOOL_DEFS: ReadonlyArray<ToolDef> = [
     name: 'alerts_settings_update',
     scope: 'firm',
     writes: true,
+    destructive: true,
     title: 'Change my StateGov alert settings',
     description:
       'THIS CHANGES HOW STATEGOV ALERTS THIS PERSON, the same as changing it under Alerts in StateGov One. Only call it ' +

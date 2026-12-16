@@ -488,6 +488,7 @@ const whipTools: Array<ToolDef> = [
     name: 'whip_record_position',
     scope: 'firm',
     writes: true,
+    destructive: true,
     title: 'Record a legislator\'s position on a whip count',
     description:
       `${WRITE_WARNING} Sets one legislator's position on one of your firm's whip counts to yes, maybe, ` +
@@ -580,6 +581,7 @@ const whipTools: Array<ToolDef> = [
     name: 'whip_assign_legislator',
     scope: 'firm',
     writes: true,
+    destructive: true,
     title: 'Assign a legislator to a teammate',
     description:
       `${WRITE_WARNING} Assigns one legislator on one of your firm's whip counts to a teammate, who ` +

@@ -500,11 +500,21 @@ describe('a valid credential reaches the MCP transport', () => {
       idempotentHint: true,
       openWorldHint: true,
     })
-    expect(byName.remove_from_watch_list.annotations).toEqual({
-      readOnlyHint: false,
-      destructiveHint: true,
-      openWorldHint: true,
-    })
+    // Assert the actual tools/list response independently of TOOL_DEFS.
+    for (const name of [
+      'remove_from_watch_list',
+      'clip_delete',
+      'clip_publish',
+      'clip_moments_settings',
+      'alerts_settings_update',
+      'whip_record_position',
+      'whip_assign_legislator',
+    ]) {
+      expect(byName[name].annotations, name).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+    }
+    for (const name of ['add_to_watch_list', 'whip_add_note']) {
+      expect(byName[name].annotations, name).toMatchObject({ readOnlyHint: false, destructiveHint: false })
+    }
 
     const rows = await db
       .select({ lastUsedAt: mcpCredentials.lastUsedAt })

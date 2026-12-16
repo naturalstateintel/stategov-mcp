@@ -27,6 +27,7 @@
  * RAW cited facts and never rank, score, or characterize a member's record.
  */
 
+import { demoAllows } from './demo-policy'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { intentField, registerFeedback, resultSignal, type FeedbackSink, type Quality } from './quality'
@@ -308,6 +309,8 @@ export const SERVER_INSTRUCTIONS =
  * simple single-tenant deployment.
  */
 export interface StatelegToolContext {
+  /** Only set by the authenticated transport for a sample workspace. */
+  demo?: boolean
   /**
    * The FIRM whose change feed `get_recent_changes` reads: the app tenant id
    * linked to the caller's subscription (`McpPrincipal.tenantId`), or
@@ -434,7 +437,7 @@ export interface ToolDef {
    */
   writes?: true
   /**
-   * True on a write tool that removes data (e.g. `remove_from_watch_list`).
+   * True for removals, overwrites and changes that can expose information publicly.
    * Announced as `destructiveHint: true`; other write tools announce `false`.
    */
   destructive?: true
@@ -4408,8 +4411,9 @@ export function registerStatelegTools(
   // could not fire — registering from one set while the gate reads another is
   // only possible if that single source is split, which the freeze prevents.
   // If a future change lets callers pass their own defs, the guard comes back.
-  if (ctx.onFeedback && tierAllowsScope(ctx.tier, 'commodity')) registerFeedback(server, ctx.onFeedback)
+  if (!ctx.demo && ctx.onFeedback && tierAllowsScope(ctx.tier, 'commodity')) registerFeedback(server, ctx.onFeedback)
   for (const def of TOOL_DEFS) {
+    if (ctx.demo && !demoAllows(def.name, def.writes)) continue
     const track = Boolean(ctx.onFeedback) && !def.writes
     server.registerTool(
       def.name,
