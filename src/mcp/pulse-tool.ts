@@ -38,7 +38,8 @@ import {
   type MediaHearingSummary,
 } from '../server/stateleg-media-api'
 import { firmFeedConfigured, listFirmChanges, type FirmChange, type FirmWatching } from '../server/stateleg-firm-feed'
-import { FollowsApiError, followsConfigured, followsFetch, type FollowGroup, type FollowsSnapshot } from '../server/stateleg-follows'
+import { FollowsApiError, followsConfigured } from '../server/stateleg-follows'
+import { hasActingOrg, isWatchListGroup, listScopeLabel, readAllFollowGroups, type ScopedFollowGroup } from './watch-lists'
 import { readCacheTtlMs } from '../server/read-cache'
 import { tierAllowsScope } from '../server/mcp-commerce/tiers.js'
 import type { McpScope } from '../server/mcp-commerce/scopes.js'
@@ -374,17 +375,20 @@ async function readChanges(
 /* (d) Watch lists ───────────────────────────────────────────────────────── */
 
 async function readWatchLists(userId: string, orgId: string | null, signal: AbortSignal) {
-  const snap = await followsFetch<FollowsSnapshot>(userId, '', { signal, actingOrgId: orgId })
-  const groups: Array<FollowGroup> = Array.isArray(snap?.groups) ? snap.groups : []
-  // `my-<id>` groups are watch lists; `sg1-follows*` is Following, not a list.
+  const groups = await readAllFollowGroups({ userId, orgId }, signal)
+  const inOrg = hasActingOrg(orgId)
   const lists = groups
-    .filter((g) => typeof g?.id === 'string' && /^my-/.test(g.id))
-    .map((g) => ({
-      id: g.id,
-      name: g.label?.trim() || 'Untitled list',
-      bill_count: (Array.isArray(g.items) ? g.items : []).filter((i) => i.type === 'bill' && i.bill).length,
-      app_url: appList(g.id),
-    }))
+    .filter((g): g is ScopedFollowGroup => isWatchListGroup(g))
+    .map((g) => {
+      const scope = listScopeLabel(g, inOrg)
+      return {
+        id: g.id,
+        name: g.label?.trim() || 'Untitled list',
+        ...(scope ? { scope } : {}),
+        bill_count: (Array.isArray(g.items) ? g.items : []).filter((i) => i.type === 'bill' && i.bill).length,
+        app_url: appList(g.id),
+      }
+    })
   return { count: lists.length, lists, app_url: `${APP_BASE}/#/lists` }
 }
 

@@ -422,7 +422,7 @@ describe('get_watched_agenda for a builder with a list', () => {
     expect(result.meetings_in_window).toEqual({ available: false, reason: expect.stringMatching(/nothing to match/) })
     expect(result.matched_meetings).toEqual([])
     expect(provenance).toEqual([])
-    expect(paths()).toEqual(['/api/service/follows'])
+    expect(paths()).toEqual(['/api/service/follows', '/api/service/follows'])
   })
 
   it('answers a missing list and another person\'s list the same way', async () => {
@@ -923,5 +923,25 @@ describe('workflow tools never read an operator-hidden bill (W106C)', () => {
     routes = []
     statuteRoutes({ json: CONTEXT }, { status: 404, json: { detail: 'Bill HB1001 not found' } })
     expect(await callError('get_bill_statutory_context', STATUTE)).toBe(hidden)
+  })
+})
+
+
+describe('workflow tools read team, private, promoted and carried-over UUID watch lists', () => {
+  it('resolves team UUID and private priv- lists from scope=org and scope=user', async () => {
+    const uuidId = '002eb290-c7bf-5c09-a123-000000000099'
+    route(/^https:\/\/platform\.test\/api\/service\/follows$/, (req) => {
+      if (req.url.searchParams.get('scope') === 'org') {
+        return { json: { owner: 'org:org_testfirm', groups: [{ id: uuidId, label: 'Client UUID', items: [bill('HB1001', '2027R')] }] } }
+      }
+      return { json: { owner: 'user:user_tester', groups: [{ id: 'priv-local', label: 'My Private', items: [bill('SB2', '2027R')] }] } }
+    })
+    route(/^https:\/\/platform\.test\/api\/hearings$/, () => ({ json: { hearings: [] } }))
+
+    const teamRes = await call('get_watched_agenda', { watch_list_id: uuidId })
+    expect(teamRes.result.watch_list).toMatchObject({ id: uuidId, name: 'Client UUID', bills_watched: 1 })
+
+    const privRes = await call('get_watched_agenda', { watch_list_id: 'My Private' })
+    expect(privRes.result.watch_list).toMatchObject({ id: 'priv-local', name: 'My Private', bills_watched: 1 })
   })
 })

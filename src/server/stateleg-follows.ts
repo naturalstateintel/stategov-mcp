@@ -1,19 +1,21 @@
 /**
- * Server-only client for a person's OWN follow groups in platform-api: their
- * watch lists and what they follow in StateGov One.
+ * Server-only client for follow groups in platform-api: a person's personal
+ * follows / private watch lists (`scope=user`) and their verified active
+ * organization's shared Team watch lists (`scope=org`).
  *
  * platform-api's `/follows` routes take a Clerk session, which this server never
  * holds. They have a service twin, `/api/service/follows` (platform-api
  * `api/follows_service.py`), that runs the same handlers for the user named in
- * `x-stategov-acting-user`, in that user's own scope only: never a firm's
- * follows, never alert settings. It is the same trust model as the Whip and
- * Clip service paths (`stategov-firm-apis.ts`): a shared secret proves the
- * caller is this server, and the acting user comes only from the
- * server-resolved MCP principal (`ctx.clerkUserId`), never from a tool argument.
+ * `x-stategov-acting-user`. It is the same trust model as the Whip and Clip
+ * service paths (`stategov-firm-apis.ts`): a shared secret proves the caller is
+ * this server, and the acting user (and optional org) come only from the
+ * server-resolved MCP principal (`ctx.clerkUserId`, `ctx.clerkOrgId`), never
+ * from a tool argument.
  *
- * When the principal also carries a Clerk org (`ctx.clerkOrgId`), it rides in
- * `x-stategov-acting-org` so platform-api can apply that org's AI policy
- * (SG-59) to the call. Same source rule: the principal only.
+ * When the principal carries a Clerk org (`ctx.clerkOrgId`), it rides in
+ * `x-stategov-acting-org` so platform-api applies that org's AI policy (SG-59),
+ * verifies active Clerk membership + role, and filters `scope=org` reads
+ * through `visible_lists()` for scoped viewers.
  *
  * Secret: `STATELEG_FOLLOWS_SERVICE_TOKEN`, equal to
  * platform-api's `FOLLOWS_SERVICE_TOKEN`. Unset here
@@ -60,6 +62,7 @@ export interface FollowGroup {
   muted_terms?: Array<string>
   app_state?: unknown
   updated_at?: string | null
+  assigned?: boolean
   /** This list's own alert setting (`GroupAlertsOut`); null or absent means every update. */
   alerts?: { mode: 'all' | 'stages' | 'off'; stages: Array<string>; campuses: Array<string>; excluded: Array<string> } | null
 }
@@ -135,12 +138,23 @@ export function followsConfigured(): boolean {
   return token().length > 0
 }
 
-/** Which person-owned surface a service call reaches, for the words a refusal uses. */
+/** Which service surface a call reaches, for the words a refusal uses. */
 export type ServiceSurface = 'watch lists' | 'alert settings'
 
-function failureSentence(status: number, detail: string | null, surface: ServiceSurface = 'watch lists'): string {
+function failureSentence(
+  status: number,
+  detail: string | null,
+  code: string | null,
+  surface: ServiceSurface = 'watch lists',
+): string {
   if (status === 401) {
     return `StateGov did not accept this AI server for ${surface}. This is a StateGov setup problem, not yours; tell your StateGov contact.`
+  }
+  if (status === 403) {
+    if (code === 'org_membership_required') {
+      return 'StateGov could not confirm your membership in this organization. Reconnect your AI from StateGov (Settings, Connect your AI).'
+    }
+    if (code === 'role' && detail) return detail.endsWith('.') ? detail : `${detail}.`
   }
   if (status === 413) return detail ? `StateGov refused: ${detail}.` : 'That is more than a watch list can hold.'
   if (status === 400 || status === 422) return detail ? `StateGov refused that change: ${detail}.` : 'StateGov refused that change.'
@@ -148,17 +162,7 @@ function failureSentence(status: number, detail: string | null, surface: Service
   return `StateGov ${surface} refused the request (${status}).`
 }
 
-/**
- * One call to the follows service path as the person. Returns parsed JSON on
- * 2xx; anything else is a `FollowsApiError` whose message is a sentence for them.
- */
-export async function followsFetch<T>(
-  userId: string,
-  path: '' | `/groups/${string}`,
-  init: ServiceFetchInit = {},
-): Promise<T> {
-  return platformServiceFetch<T>(userId, `/api/service/follows${path}`, init, 'watch lists')
-}
+export type FollowsScope = 'user' | 'org'
 
 export interface ServiceFetchInit {
   method?: 'GET' | 'PUT' | 'PATCH' | 'DELETE'
@@ -166,6 +170,32 @@ export interface ServiceFetchInit {
   signal?: AbortSignal
   /** The principal's Clerk org, when it has one. Never from a tool argument. */
   actingOrgId?: string | null
+  /** Target follow owner: `'user'` (default, personal/private) or `'org'` (team). */
+  scope?: FollowsScope
+}
+
+/**
+ * One call to the follows service path as the person (or their verified org
+ * when `init.scope === 'org'`). Returns parsed JSON on 2xx; anything else is a
+ * `FollowsApiError` whose message is a sentence for them.
+ */
+export async function followsFetch<T>(
+  userId: string,
+  path: '' | `/groups/${string}`,
+  init: ServiceFetchInit = {},
+): Promise<T> {
+  if (init.scope === 'org') {
+    const orgId = actingOrgHeaderValue(init.actingOrgId)
+    if (!orgId || orgId === INVALID_ORG) {
+      throw new FollowsApiError(
+        0,
+        'invalid_acting_org',
+        'StateGov could not confirm your organization for this request. Tell your StateGov contact.',
+      )
+    }
+  }
+  const qs = init.scope === 'org' ? '?scope=org' : ''
+  return platformServiceFetch<T>(userId, `/api/service/follows${path}${qs}`, init, 'watch lists')
 }
 
 /**
@@ -220,7 +250,7 @@ export async function platformServiceFetch<T>(
     if (res.status === 403 && (isAiConnectorsBlocked(body) || isAiConnectorsBlocked(body?.detail))) {
       throw new FollowsApiError(403, AI_CONNECTORS_BLOCKED_CODE, AI_CONNECTORS_BLOCKED_DESCRIPTION)
     }
-    // A refusal with its own sentence (alert policy: invalid_policy, rule_locked_by_org, stale).
+    // A refusal with its own sentence (alert policy: invalid_policy, rule_locked_by_org, stale, role).
     // Upstream text is bounded before it reaches a sentence: the detail loses
     // control characters and is cut short, and a code must look like a code.
     const own = typeof body?.message === 'string' ? body.message : null
@@ -228,7 +258,7 @@ export async function platformServiceFetch<T>(
     const rawDetail = typeof body?.detail === 'string' ? body.detail : (typeof detailObj?.message === 'string' ? detailObj.message : own)
     const detail = safeErrorDetail(rawDetail)
     const code = safeErrorCode(typeof body?.code === 'string' ? body.code : (typeof detailObj?.code === 'string' ? detailObj.code : rawDetail))
-    throw new FollowsApiError(res.status, code, failureSentence(res.status, detail, surface))
+    throw new FollowsApiError(res.status, code, failureSentence(res.status, detail, code, surface))
   }
   return parsed as T
 }

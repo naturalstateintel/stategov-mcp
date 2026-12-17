@@ -27,7 +27,15 @@
  */
 import { z } from 'zod'
 
-import { FollowsApiError, followsFetch, platformServiceFetch, type FollowGroup, type FollowsSnapshot } from '../server/stateleg-follows'
+import { FollowsApiError, followsFetch, platformServiceFetch, type FollowGroup } from '../server/stateleg-follows'
+import {
+  WATCH_LIST_ID_RE,
+  hasActingOrg,
+  isWatchListGroup,
+  listScopeLabel,
+  readAllFollowGroups,
+  type ScopedFollowGroup,
+} from './watch-lists'
 import { cited, substratePath, type McpProvenanceEntry } from './provenance'
 import type { StatelegToolContext, ToolDef } from './stateleg-tools'
 
@@ -138,12 +146,11 @@ export interface AlertPolicy {
 }
 
 type ListAlerts = NonNullable<FollowGroup['alerts']>
-type GroupWithAlerts = FollowGroup
+type GroupWithAlerts = ScopedFollowGroup
 
 /* ── Identity and calls ───────────────────────────────────────────────────── */
 
-/** A person's own watch list id. No dots, so `.` and `..` can never reach a path. */
-export const WATCH_LIST_ID_RE = /^my-[A-Za-z0-9_-]{1,96}$/
+export { WATCH_LIST_ID_RE }
 
 export const NO_PERSON_ALERTS_MESSAGE =
   'Alert settings belong to a person, and this key is not tied to one. ' +
@@ -182,17 +189,19 @@ async function readPolicy(actor: { userId: string; orgId: string | null }, signa
 }
 
 async function readLists(actor: { userId: string; orgId: string | null }, signal?: AbortSignal): Promise<Array<GroupWithAlerts>> {
-  const snap = await followsFetch<FollowsSnapshot>(actor.userId, '', { signal, actingOrgId: actor.orgId })
-  return (Array.isArray(snap?.groups) ? snap.groups : []).filter((g) => /^my-/.test(g.id))
+  const groups = await readAllFollowGroups(actor, signal)
+  return groups.filter((g): g is GroupWithAlerts => isWatchListGroup(g))
 }
 
 /* ── Output ───────────────────────────────────────────────────────────────── */
 
-function listAlertsOut(g: GroupWithAlerts) {
+function listAlertsOut(g: GroupWithAlerts, inOrg: boolean) {
   const a = g.alerts
+  const scope = listScopeLabel(g, inOrg)
   return {
     watch_list_id: g.id,
     name: g.label?.trim() || 'Untitled list',
+    ...(scope ? { scope } : {}),
     // No saved setting means every update.
     alerts: a ? { mode: a.mode, stages: a.stages, campuses: a.campuses } : { mode: 'all', stages: [], campuses: [] },
   }
@@ -233,11 +242,15 @@ export function policyOut(p: AlertPolicy) {
  * watch list's alert setting. The caller's own records, never another person's.
  */
 function alertCites(data: unknown): Array<McpProvenanceEntry> {
-  const lists = (data as { watch_lists?: Array<{ watch_list_id: string }> }).watch_lists ?? []
+  const lists = (data as { watch_lists?: Array<{ watch_list_id: string; scope?: string }> }).watch_lists ?? []
   return [
     cited('alert_policy', 'account_setting', substratePath('platform', '/api/me/alert-policy')),
     ...lists.map((l) =>
-      cited(`watch_list_alerts:${l.watch_list_id}`, 'account_setting', substratePath('platform', `/api/follows/groups/${encodeURIComponent(l.watch_list_id)}/alerts`)),
+      cited(
+        `watch_list_alerts:${l.watch_list_id}`,
+        'account_setting',
+        substratePath('platform', `/api/follows/groups/${encodeURIComponent(l.watch_list_id)}/alerts${l.scope === 'team' ? '?scope=org' : ''}`),
+      ),
     ),
   ]
 }
@@ -258,9 +271,10 @@ async function snapshot(actor: { userId: string; orgId: string | null }, signal?
       (err: unknown) => ({ ok: false as const, reason: err instanceof Error ? err.message : 'Watch lists could not be read.' }),
     ),
   ])
+  const inOrg = hasActingOrg(actor.orgId)
   return {
     ...policyOut(policy),
-    watch_lists: lists.ok ? lists.groups.map(listAlertsOut) : [],
+    watch_lists: lists.ok ? lists.groups.map((g) => listAlertsOut(g, inOrg)) : [],
     ...(lists.ok ? {} : { watch_lists_unavailable: lists.reason }),
     options: OPTIONS,
   }
@@ -425,13 +439,15 @@ export const ALERT_TOOL_DEFS: ReadonlyArray<ToolDef> = [
       const listsChanged: Array<string> = []
       for (const l of plan.lists) {
         // Keep campus filters the person set in the app; this tool does not edit them.
-        const current = known!.get(l.id)!.alerts
+        const targetGroup = known!.get(l.id)!
+        const current = targetGroup.alerts
         const keepCampuses = l.mode !== 'off' ? (current?.campuses ?? []) : []
         await followsFetch(actor.userId, `/groups/${encodeURIComponent(l.id)}/alerts`, {
           method: 'PUT',
           body: { mode: l.mode, stages: l.stages, campuses: keepCampuses, excluded: keepCampuses.length ? (current?.excluded ?? []) : [] },
           signal,
           actingOrgId: actor.orgId,
+          ...(targetGroup.ownerScope === 'org' ? { scope: 'org' as const } : {}),
         }).catch((err: unknown) => {
           if (err instanceof FollowsApiError && (err.status === 404 || err.status === 405)) {
             throw new Error(

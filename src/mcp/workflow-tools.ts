@@ -51,7 +51,8 @@ import {
   type HearingDetail,
   type HearingSummary,
 } from '../server/stateleg-api'
-import { followsConfigured, followsFetch, type FollowGroup, type FollowsSnapshot } from '../server/stateleg-follows'
+import { followsConfigured, type FollowGroup } from '../server/stateleg-follows'
+import { isWatchListGroup, readAllFollowGroups } from './watch-lists'
 import { tierAllowsScope } from '../server/mcp-commerce/tiers.js'
 import type { McpScope } from '../server/mcp-commerce/scopes.js'
 import { cited, isAbsoluteHttpUrl, preferUrl, substratePath, unavailable, urlLocator, type McpLocator, type McpProvenanceEntry } from './provenance'
@@ -206,7 +207,7 @@ export function listNotFound(ref: string): string {
   return `No watch list "${ref}" is among your own StateGov watch lists. Use a list id or exact list name from list_watch_lists.`
 }
 
-const isList = (g: FollowGroup) => typeof g?.id === 'string' && /^my-/.test(g.id)
+const isList = isWatchListGroup
 const listName = (g: FollowGroup) => g.label?.trim() || 'Untitled list'
 
 /**
@@ -279,8 +280,7 @@ async function ownList(
   ref: string,
   signal: AbortSignal | undefined,
 ): Promise<FollowGroup> {
-  const snap = await followsFetch<FollowsSnapshot>(userId, '', { signal, actingOrgId: orgId })
-  const groups: Array<FollowGroup> = Array.isArray(snap?.groups) ? snap.groups : []
+  const groups = await readAllFollowGroups({ userId, orgId }, signal)
   return resolveOwnList(groups, ref)
 }
 
@@ -632,7 +632,7 @@ export const WATCHED_AGENDA_TOOL_DEF: ToolDef = {
     'no tracked bill. At most 20 meetings are read per call: when next_cursor is set, call again with cursor to continue, ' +
     'and say the scan is partial until complete is true. Requires a person-linked key and the calendars scope.',
   inputSchema: {
-    watch_list_id: z.string().trim().min(1).max(200).describe('Watch list id (my-...) or exact name, from list_watch_lists'),
+    watch_list_id: z.string().trim().min(1).max(200).describe('Watch list id or exact name, from list_watch_lists'),
     days_ahead: z
       .number()
       .int()
@@ -885,7 +885,7 @@ export const WATCHLIST_AMENDMENTS_TOOL_DEF: ToolDef = {
     'bills (default 10, max 25) are read per call: when next_cursor is set, call again with cursor. Never call the ' +
     'list all clear unless complete is true. coverage_note states what a filing-date filter cannot see; repeat it.',
   inputSchema: {
-    watch_list_id: z.string().trim().min(1).max(200).describe('Watch list id (my-...) or exact name, from list_watch_lists'),
+    watch_list_id: z.string().trim().min(1).max(200).describe('Watch list id or exact name, from list_watch_lists'),
     session_code: z.string().trim().regex(/^[0-9]{4}[A-Za-z0-9]{1,4}$/, 'a session code like 2027R').describe("ArkLeg session code, e.g. '2027R'"),
     since: z.string().trim().refine(isCalendarDate, 'a date in the form YYYY-MM-DD').describe('Inclusive Arkansas filing date, YYYY-MM-DD'),
     limit: z

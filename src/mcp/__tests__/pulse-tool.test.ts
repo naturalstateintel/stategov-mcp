@@ -307,10 +307,10 @@ describe('get_today_pulse for a builder in a firm', () => {
       bill: { bill_id: 'HB1001', app_url: 'https://app.stategov.io/#/bill/2027R%3AHB1001' },
     })
 
-    // Watch lists: lists only, not Following.
+    // Watch lists: lists only, not Following, carrying team/private scope for org members.
     expect(result.watch_lists).toEqual({
       count: 1,
-      lists: [{ id: 'my-abc', name: 'Roads', bill_count: 2, app_url: 'https://app.stategov.io/#/list/my-abc' }],
+      lists: [{ id: 'my-abc', name: 'Roads', scope: 'team', bill_count: 2, app_url: 'https://app.stategov.io/#/list/my-abc' }],
       app_url: 'https://app.stategov.io/#/lists',
     })
 

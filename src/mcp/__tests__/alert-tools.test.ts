@@ -359,3 +359,56 @@ describe('alert settings hardening (W106C)', () => {
     },
   )
 })
+
+
+describe('org team, private and UUID watch list alerts', () => {
+  const UUID_ID = '002eb290-c7bf-5c09-a123-000000000055'
+
+  it('reads team and private watch lists and routes alert updates to the owning scope', async () => {
+    route('GET', /^https:\/\/platform\.test\/api\/service\/alert-policy$/, () => ({ json: policy({ tenant_key: 'org:org_testfirm' }) }))
+    route('GET', /^https:\/\/platform\.test\/api\/service\/follows$/, (req) => {
+      if (req.url.searchParams.get('scope') === 'org') {
+        return {
+          json: {
+            owner: 'org:org_testfirm',
+            groups: [
+              { id: UUID_ID, label: 'Carried Client', items: [], alerts: { mode: 'stages', stages: ['hearing'], campuses: ['Main'], excluded: [] } },
+              { id: 'list-prom', label: 'Promoted List', items: [], alerts: null },
+            ],
+          },
+        }
+      }
+      return {
+        json: {
+          owner: 'user:user_tester',
+          groups: [
+            { id: 'priv-solo', label: 'Private List', items: [], alerts: null },
+            { id: 'sg1-follows', label: 'Following', items: [] },
+          ],
+        },
+      }
+    })
+    route('PUT', /\/api\/service\/follows\/groups\/[^/]+\/alerts$/, (req) => ({ json: { ...req.body } }))
+
+    const got = body(await call(MEMBER, 'alerts_settings_get'))
+    expect(got.result.watch_lists.map((w: any) => ({ id: w.watch_list_id, scope: w.scope }))).toEqual([
+      { id: UUID_ID, scope: 'team' },
+      { id: 'list-prom', scope: 'team' },
+      { id: 'priv-solo', scope: 'private' },
+    ])
+
+    await call(MEMBER, 'alerts_settings_update', {
+      watch_lists: [
+        { watch_list_id: UUID_ID, mode: 'stages', stages: ['final'] },
+        { watch_list_id: 'priv-solo', mode: 'off' },
+      ],
+    })
+    const puts = seen.filter((s) => s.method === 'PUT')
+    expect(puts.map((p) => `${p.url.pathname}${p.url.search}`)).toEqual([
+      `/api/service/follows/groups/${UUID_ID}/alerts?scope=org`,
+      '/api/service/follows/groups/priv-solo/alerts',
+    ])
+    // Preserved campus filter on the org UUID list.
+    expect(puts[0].body.campuses).toEqual(['Main'])
+  })
+})

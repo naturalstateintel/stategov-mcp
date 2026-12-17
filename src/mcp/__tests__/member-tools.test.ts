@@ -250,13 +250,19 @@ describe('whose lists', () => {
     followsRoutes()
     const res = await call(PERSON, 'list_watch_lists')
     expect(res.isError).toBeFalsy()
-    expect(seen).toHaveLength(1)
-    expect(seen[0].url.pathname).toBe('/api/service/follows')
-    expect(seen[0].headers['x-stategov-acting-user']).toBe('user_tester')
-    expect(seen[0].headers['x-stategov-service-token']).toBe(SERVICE_TOKEN)
-    // SG-59: the principal's org rides along so platform-api can apply that
-    // org's AI policy. It comes from the principal, never a tool argument.
-    expect(seen[0].headers['x-stategov-acting-org']).toBe(PERSON.clerkOrgId)
+    // Org members read both personal (Following + private lists) and org (Team lists).
+    expect(seen).toHaveLength(2)
+    expect(seen.map((s) => `${s.url.pathname}${s.url.search}`).sort()).toEqual([
+      '/api/service/follows',
+      '/api/service/follows?scope=org',
+    ])
+    for (const req of seen) {
+      expect(req.headers['x-stategov-acting-user']).toBe('user_tester')
+      expect(req.headers['x-stategov-service-token']).toBe(SERVICE_TOKEN)
+      // SG-59: the principal's org rides along so platform-api can apply that
+      // org's AI policy. It comes from the principal, never a tool argument.
+      expect(req.headers['x-stategov-acting-org']).toBe(PERSON.clerkOrgId)
+    }
   })
 
   it('no tool takes a user, org or tenant argument', () => {
@@ -600,5 +606,127 @@ describe('watch list bill checks treat an operator-hidden bill as unknown (W106C
     expect(notAdded.HB2).toBe('StateGov has no HB2.')
     expect(notAdded.SB99).toBe('StateGov has no SB99.')
     expect(JSON.stringify(result)).not.toContain('Title of HB2')
+  })
+})
+
+
+describe('organization team & private watch lists and all StateGov list id shapes', () => {
+  const UUID_LIST = '002eb290-c7bf-5c09-a123-000000000001'
+  const SOLO: StatelegToolContext = { tier: 'builder', clerkUserId: 'user_solo' }
+
+  function scopedFollowsRoutes(orgGroups: Array<any>, userGroups: Array<any>) {
+    const putCalls: Array<{ id: string; scope: string | null; body: any }> = []
+    route('GET', /^https:\/\/platform\.test\/api\/service\/follows$/, (req) => {
+      const isOrg = req.url.searchParams.get('scope') === 'org'
+      return {
+        json: isOrg
+          ? { owner: 'org:org_testfirm', groups: orgGroups }
+          : { owner: 'user:user_tester', groups: userGroups },
+      }
+    })
+    route('PUT', /^https:\/\/platform\.test\/api\/service\/follows\/groups\/([^/]+)$/, (req, m) => {
+      putCalls.push({ id: decodeURIComponent(m[1]), scope: req.url.searchParams.get('scope'), body: req.body })
+      return { json: { accepted: req.body.items?.length ?? 0, removed: 0, unresolved: [] } }
+    })
+    return putCalls
+  }
+
+  it('merges team (my-, list-, UUID) and private (priv-) lists, dedupes with team winning, and excludes sg1-* system groups', async () => {
+    scopedFollowsRoutes(
+      [
+        { id: 'my-team', label: 'Team AI', items: [{ id: 'b1', type: 'bill', label: null, jurisdiction: 'AR', bill: 'HB1001', session_code: '2027R', bill_title: 'AI Act' }] },
+        { id: 'list-promoted', label: 'Promoted Health', items: [], app_state: { v: 1, list: { id: 'priv-old', name: 'Promoted Health', goals: ['Medicaid'], bills: [] } } },
+        { id: UUID_LIST, label: 'Lobby AR Client', items: [{ id: 'b2', type: 'bill', label: null, jurisdiction: 'AR', bill: 'SB5', session_code: '2027R', bill_title: 'Tax' }] },
+        { id: 'my-dup', label: 'Team Copy', items: [] },
+        { id: 'first-watch-list', label: 'Ignored placeholder', items: [] },
+      ],
+      [
+        { id: 'priv-personal', label: 'Private Notes', items: [] },
+        { id: 'my-dup', label: 'Stale Private Copy', items: [] },
+        { id: 'sg1-alert-marks', label: 'Alerts opened', items: [] },
+        { id: 'sg1-feedback', label: 'Expert feedback', items: [] },
+        { id: 'sg1-rpt-abc', label: 'Saved report', items: [] },
+        followingGroup(),
+      ],
+    )
+
+    const { result } = body(await call(PERSON, 'list_watch_lists'))
+    expect(result.lists.map((l: any) => ({ id: l.id, name: l.name, scope: l.scope }))).toEqual([
+      { id: 'my-team', name: 'Team AI', scope: 'team' },
+      { id: 'list-promoted', name: 'Promoted Health', scope: 'team' },
+      { id: UUID_LIST, name: 'Lobby AR Client', scope: 'team' },
+      { id: 'my-dup', name: 'Team Copy', scope: 'team' },
+      { id: 'priv-personal', name: 'Private Notes', scope: 'private' },
+    ])
+    expect(result.lists[1].goals).toEqual(['Medicaid'])
+    expect(result.following.committees).toHaveLength(1)
+  })
+
+  it('solo account reads only scope=user, omits scope label, and rejects scope=team on create', async () => {
+    const putCalls = scopedFollowsRoutes([], [listGroup(), followingGroup()])
+    const { result } = body(await call(SOLO, 'list_watch_lists'))
+    expect(seen).toHaveLength(1)
+    expect(seen[0].url.search).toBe('')
+    expect(result.lists[0]).not.toHaveProperty('scope')
+
+    const err = await call(SOLO, 'create_watch_list', { list_name: 'Nope', scope: 'team' })
+    expect(err.isError).toBe(true)
+    expect(err.content[0].text).toMatch(/not connected to a StateGov organization/i)
+    expect(putCalls).toEqual([])
+  })
+
+  it('creates team lists by default in an org (my- -> scope=org) and private lists when scope=private (priv- -> scope=user)', async () => {
+    const putCalls = scopedFollowsRoutes([], [followingGroup()])
+    billRoutes()
+
+    const teamRes = body(await call(PERSON, 'create_watch_list', { list_name: 'Higher Ed', bills: ['HB1001'] }))
+    expect(teamRes.result.list.scope).toBe('team')
+    expect(teamRes.result.list.id).toMatch(/^my-/)
+    expect(putCalls[0].scope).toBe('org')
+
+    const privRes = body(await call(PERSON, 'create_watch_list', { list_name: 'My Scratch', scope: 'private' }))
+    expect(privRes.result.list.scope).toBe('private')
+    expect(privRes.result.list.id).toMatch(/^priv-/)
+    expect(putCalls[1].scope).toBeNull()
+  })
+
+  it('tells viewers who cannot create team lists to use scope: "private"', async () => {
+    route('GET', /^https:\/\/platform\.test\/api\/service\/follows$/, (req) => ({
+      json: req.url.searchParams.get('scope') === 'org'
+        ? { owner: 'org:org_testfirm', groups: [] }
+        : { owner: 'user:user_tester', groups: [followingGroup()] },
+    }))
+    route('PUT', /^https:\/\/platform\.test\/api\/service\/follows\/groups\/[^/]+$/, () => ({
+      status: 403,
+      json: { detail: { code: 'role', message: 'Your role in this organization (viewer) cannot make this change.' } },
+    }))
+    const err = await call(PERSON, 'create_watch_list', { list_name: 'Blocked Team' })
+    expect(err.isError).toBe(true)
+    expect(err.content[0].text).toMatch(/viewer/)
+    expect(err.content[0].text).toMatch(/scope: "private"/)
+  })
+
+  it('routes add_to_watch_list edits to scope=org for team/UUID/promoted lists and scope=user for private lists', async () => {
+    const putCalls = scopedFollowsRoutes(
+      [
+        { id: UUID_LIST, label: 'Lobby AR Client', items: [] },
+        { id: 'list-prom1', label: 'Promoted', items: [], app_state: { v: 1, list: { id: 'priv-src', name: 'Promoted', bills: [] } } },
+      ],
+      [{ id: 'priv-mine', label: 'Private One', items: [] }],
+    )
+    billRoutes()
+
+    await call(PERSON, 'add_to_watch_list', { list: UUID_LIST, bills: ['HB1001'] })
+    await call(PERSON, 'add_to_watch_list', { list: 'Promoted', bills: ['HB1001'] })
+    await call(PERSON, 'add_to_watch_list', { list: 'Private One', bills: ['HB1001'] })
+
+    expect(putCalls.map((w) => ({ id: w.id, scope: w.scope }))).toEqual([
+      { id: UUID_LIST, scope: 'org' },
+      { id: 'list-prom1', scope: 'org' },
+      { id: 'priv-mine', scope: null },
+    ])
+    // Promoted list keeps its app_state synced with its new list-* id.
+    expect(putCalls[1].body.app_state.list.id).toBe('list-prom1')
+    expect(putCalls[1].body.app_state.list.bills).toEqual(['2027R:HB1001'])
   })
 })

@@ -94,3 +94,42 @@ describe('followsFetch refusals', () => {
     expect(err.message).not.toContain('administrator')
   })
 })
+
+
+describe('followsFetch scope=org and org-scoped refusals', () => {
+  it('appends ?scope=org for org-scoped reads and writes when actingOrgId is present', async () => {
+    await followsFetch('user_abc', '', { actingOrgId: 'org_firm1', scope: 'org' })
+    expect(fetchMock.mock.calls[0][0]).toBe('http://platform.test/api/service/follows?scope=org')
+    expect(sentHeaders()['x-stategov-acting-org']).toBe('org_firm1')
+
+    await followsFetch('user_abc', '/groups/my-1', { method: 'PUT', body: { label: 'x', items: [] }, actingOrgId: 'org_firm1', scope: 'org' })
+    expect(fetchMock.mock.calls[1][0]).toBe('http://platform.test/api/service/follows/groups/my-1?scope=org')
+  })
+
+  it('fails closed when scope=org is requested without a valid actingOrgId', async () => {
+    for (const orgId of [undefined, null, '', '   ', 'bad']) {
+      const err = await followsFetch('user_abc', '', { actingOrgId: orgId as string | null | undefined, scope: 'org' }).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(FollowsApiError)
+      expect((err as FollowsApiError).code).toBe('invalid_acting_org')
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('surfaces clean sentences for 403 role and org_membership_required', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: { code: 'role', message: 'Your role in this organization (viewer) cannot make this change.' } }), { status: 403 }),
+    )
+    const roleErr = (await followsFetch('user_abc', '/groups/my-1', { method: 'PUT', actingOrgId: 'org_firm1', scope: 'org' }).catch((e: unknown) => e)) as FollowsApiError
+    expect(roleErr.status).toBe(403)
+    expect(roleErr.code).toBe('role')
+    expect(roleErr.message).toBe('Your role in this organization (viewer) cannot make this change.')
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: { code: 'org_membership_required', message: 'not a member' } }), { status: 403 }),
+    )
+    const memErr = (await followsFetch('user_abc', '', { actingOrgId: 'org_firm1', scope: 'org' }).catch((e: unknown) => e)) as FollowsApiError
+    expect(memErr.status).toBe(403)
+    expect(memErr.code).toBe('org_membership_required')
+    expect(memErr.message).toMatch(/membership in this organization/i)
+  })
+})

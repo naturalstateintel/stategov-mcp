@@ -40,13 +40,25 @@ import {
   type TranscriptSegment,
 } from '../server/stateleg-media-api'
 import {
+  FollowsApiError,
   followsFetch,
   type FollowGroup,
   type FollowInput,
   type FollowRow,
-  type FollowsSnapshot,
+  type FollowsScope,
   type GroupWriteResult,
 } from '../server/stateleg-follows'
+import {
+  FOLLOWING_GROUP,
+  FOLLOWING_MAJOR_GROUP,
+  hasActingOrg,
+  isFollowingGroup,
+  isWatchListGroup,
+  listScopeLabel,
+  readAllFollowGroups,
+  type FollowsActor,
+  type ScopedFollowGroup,
+} from './watch-lists'
 import { cited, citedTranscript, substratePath, unavailable, type McpLocator, type McpProvenanceEntry } from './provenance'
 import type { StatelegToolContext, ToolDef } from './stateleg-tools'
 
@@ -65,8 +77,7 @@ export const NO_PERSON_MESSAGE =
   'This key is not tied to a person, so it has no watch lists. ' +
   'Connect your AI from StateGov while signed in (Settings, Connect your AI) to use your own lists.'
 
-/** The acting person (and their org, when the principal has one). */
-type FollowsActor = { userId: string; orgId?: string | null }
+export { FOLLOWING_GROUP, FOLLOWING_MAJOR_GROUP }
 
 /** The person the list tools act for, and their org when the principal has
  *  one (sent to platform-api as the acting org, SG-59). Principal only. */
@@ -202,23 +213,27 @@ async function resolveBills(
 
 /* ── Follow groups ────────────────────────────────────────────────────────── */
 
-export const FOLLOWING_GROUP = 'sg1-follows'
-export const FOLLOWING_MAJOR_GROUP = 'sg1-follows-major'
-const isList = (g: FollowGroup) => /^my-/.test(g.id)
-const isFollowing = (g: FollowGroup) => g.id === FOLLOWING_GROUP || g.id === FOLLOWING_MAJOR_GROUP
+const isList = isWatchListGroup
+const isFollowing = isFollowingGroup
 const groupName = (g: FollowGroup) => (isFollowing(g) ? 'Following' : g.label?.trim() || 'Untitled list')
 
-async function readFollows(actor: FollowsActor, signal?: AbortSignal): Promise<Array<FollowGroup>> {
-  const snap = await followsFetch<FollowsSnapshot>(actor.userId, '', { signal, actingOrgId: actor.orgId })
-  return Array.isArray(snap?.groups) ? snap.groups : []
+async function readFollows(actor: FollowsActor, signal?: AbortSignal): Promise<Array<ScopedFollowGroup>> {
+  return readAllFollowGroups(actor, signal)
 }
 
-async function writeGroup(actor: FollowsActor, id: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<GroupWriteResult> {
+async function writeGroup(
+  actor: FollowsActor,
+  id: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  scope: FollowsScope = 'user',
+): Promise<GroupWriteResult> {
   return followsFetch<GroupWriteResult>(actor.userId, `/groups/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body,
     signal,
     actingOrgId: actor.orgId,
+    ...(scope === 'org' ? { scope: 'org' as const } : {}),
   })
 }
 
@@ -238,10 +253,12 @@ function billKeysOf(g: FollowGroup): Array<string> {
   return g.items.filter((i) => i.type === 'bill' && i.bill && i.session_code).map((i) => billKey(i.session_code as string, i.bill as string))
 }
 
-/** StateGov One's copy of a list, when the group carries one for itself. */
+/** StateGov One's copy of a list, when the group carries one for itself (including promoted `list-*` copies). */
 function listDoc(g: FollowGroup): { v: number; list: Record<string, unknown> } | null {
   const d = g.app_state as { v?: unknown; list?: Record<string, unknown> } | null | undefined
-  return d && d.v === 1 && d.list && typeof d.list === 'object' && d.list.id === g.id ? (d as { v: number; list: Record<string, unknown> }) : null
+  return d && d.v === 1 && d.list && typeof d.list === 'object' && (d.list.id === g.id || /^list-/.test(g.id))
+    ? (d as { v: number; list: Record<string, unknown> })
+    : null
 }
 
 function goalsOf(g: FollowGroup): Array<string> {
@@ -250,8 +267,8 @@ function goalsOf(g: FollowGroup): Array<string> {
   return Array.isArray(doc?.list.goals) ? (doc!.list.goals as Array<unknown>).filter((x): x is string => typeof x === 'string') : []
 }
 
-function findList(groups: ReadonlyArray<FollowGroup>, ref: string): FollowGroup {
-  const lists = groups.filter(isList)
+function findList(groups: ReadonlyArray<ScopedFollowGroup>, ref: string): ScopedFollowGroup {
+  const lists = groups.filter((g): g is ScopedFollowGroup => isList(g))
   const want = ref.trim()
   const lower = want.toLowerCase()
   const byId = lists.find((g) => g.id === want)
@@ -273,7 +290,7 @@ function findList(groups: ReadonlyArray<FollowGroup>, ref: string): FollowGroup 
  */
 async function writeListBills(
   actor: FollowsActor,
-  g: FollowGroup,
+  g: ScopedFollowGroup,
   keys: ReadonlyArray<string>,
   signal?: AbortSignal,
 ): Promise<GroupWriteResult> {
@@ -284,8 +301,8 @@ async function writeListBills(
   })
   const body: Record<string, unknown> = { label: groupName(g), items: [...others, ...bills] }
   const doc = listDoc(g)
-  if (doc) body.app_state = { ...doc, list: { ...doc.list, bills: [...keys], at: Date.now() } }
-  return writeGroup(actor, g.id, body, signal)
+  if (doc) body.app_state = { ...doc, list: { ...doc.list, id: g.id, bills: [...keys], at: Date.now() } }
+  return writeGroup(actor, g.id, body, signal, g.ownerScope)
 }
 
 function unresolvedMeasures(res: GroupWriteResult | null | undefined): Set<string> {
@@ -717,7 +734,7 @@ function readCites(data: unknown): Cites {
   return ((data as { _cite?: Cites } | null)?._cite ?? {}) as Cites
 }
 
-function listOut(g: FollowGroup) {
+function listOut(g: ScopedFollowGroup, inOrg: boolean) {
   const bills = g.items
     .filter((i) => i.type === 'bill' && i.bill)
     .map((i) => ({
@@ -726,9 +743,11 @@ function listOut(g: FollowGroup) {
       title: i.bill_title ?? null,
       open_in_app: i.session_code ? appBill(i.session_code, i.bill as string) : null,
     }))
+  const scope = listScopeLabel(g, inOrg)
   return {
     id: g.id,
     name: groupName(g),
+    ...(scope ? { scope } : {}),
     goals: goalsOf(g),
     bills,
     other_follows: g.items.length - bills.length,
@@ -743,14 +762,16 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
     scope: 'firm',
     title: 'List my watch lists',
     description:
-      "The signed-in person's own StateGov watch lists (each with its name, goals and bills) and what they follow " +
-      '(committees and bills on Following). These are the same lists StateGov One shows them. Use the list id or ' +
-      'name with add_to_watch_list and remove_from_watch_list. Each bill and list carries an open_in_app link.',
+      "The signed-in person's StateGov watch lists (their organization's Team lists and any Private lists, each with " +
+      'its name, goals and bills) and what they follow (committees and bills on Following). These are the same lists ' +
+      'StateGov shows them. Use the list id or name with add_to_watch_list and remove_from_watch_list. Each bill and ' +
+      'list carries an open_in_app link.',
     inputSchema: {},
     run: async (_a, signal, ctx) => {
       const actor = personId(ctx)
+      const inOrg = hasActingOrg(actor.orgId)
       const groups = await readFollows(actor, signal)
-      const lists = groups.filter(isList).map(listOut)
+      const lists = groups.filter((g): g is ScopedFollowGroup => isList(g)).map((g) => listOut(g, inOrg))
       const following = groups.filter(isFollowing)
       const level = (g: FollowGroup) => (g.id === FOLLOWING_MAJOR_GROUP ? 'Major changes' : 'All changes')
       const committees = following.flatMap((g) =>
@@ -784,18 +805,29 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
     writes: true,
     title: 'Make a watch list',
     description:
-      "THIS CREATES a new watch list in the signed-in person's own StateGov account, with a name, an optional goal " +
-      '(one sentence on why the list exists) and optional first bills. It shows up in StateGov One on every device. ' +
-      'Call it only when the person asked for a new list. Bills are checked first; any StateGov cannot find are left ' +
-      'off and listed in not_added. To add bills to a list that exists, use add_to_watch_list.',
+      'THIS CREATES a new watch list in StateGov, with a name, an optional goal (one sentence on why the list exists) ' +
+      'and optional first bills. In an organization, new lists default to "team" (shared with the organization) unless ' +
+      'scope is set to "private". It shows up in StateGov on every device. Call it only when the person asked for a ' +
+      'new list. Bills are checked first; any StateGov cannot find are left off and listed in not_added. To add bills ' +
+      'to a list that exists, use add_to_watch_list.',
     inputSchema: {
       list_name: z.string().trim().min(1).max(200).describe('Name of the list, e.g. "School funding"'),
       goal: z.string().trim().max(280).optional().describe('Why the list exists, in one sentence'),
       bills: billsArg('Bills to put on it, like "HB1001" or "2025R:SB12"', 0).optional(),
       session_code: sessionArg,
+      scope: z
+        .enum(['team', 'private'])
+        .optional()
+        .describe('In an organization: "team" (shared, default) or "private" (only you). Leave out for personal accounts.'),
     },
     run: async (a, signal, ctx) => {
       const actor = personId(ctx)
+      const inOrg = hasActingOrg(actor.orgId)
+      const requestedScope = a.scope as 'team' | 'private' | undefined
+      if (!inOrg && requestedScope === 'team') {
+        throw new Error('You are not connected to a StateGov organization, so there are no team watch lists. Leave scope out or use "private".')
+      }
+      const targetScope: FollowsScope = inOrg && requestedScope !== 'private' ? 'org' : 'user'
       const name = String(a.list_name).trim()
       const groups = await readFollows(actor, signal)
       const clash = groups.filter(isList).find((g) => groupName(g).toLowerCase() === name.toLowerCase())
@@ -803,18 +835,27 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
       const { ok, missed } = await resolveBills((a.bills as Array<string> | undefined) ?? [], a.session_code as string | undefined, signal)
       const keys = [...new Set(ok.map((b) => billKey(b.session, b.measure)))]
       const goals = typeof a.goal === 'string' && a.goal.trim() ? [a.goal.trim()] : []
-      const id = `my-${Date.now().toString(36)}`
-      const res = await writeGroup(
-        actor,
-        id,
-        {
-          label: name,
-          items: keys.map((k) => ({ type: 'bill', bill: k.split(':')[1], session_code: k.split(':')[0], jurisdiction: 'AR' })),
-          goals,
-          app_state: { v: 1, list: { id, name, goals, bills: keys, dismissed: [], mute: [], at: Date.now() } },
-        },
-        signal,
-      )
+      const id = `${inOrg && targetScope === 'user' ? 'priv' : 'my'}-${Date.now().toString(36)}`
+      let res: GroupWriteResult
+      try {
+        res = await writeGroup(
+          actor,
+          id,
+          {
+            label: name,
+            items: keys.map((k) => ({ type: 'bill', bill: k.split(':')[1], session_code: k.split(':')[0], jurisdiction: 'AR' })),
+            goals,
+            app_state: { v: 1, list: { id, name, goals, bills: keys, dismissed: [], mute: [], at: Date.now() } },
+          },
+          signal,
+          targetScope,
+        )
+      } catch (err) {
+        if (err instanceof FollowsApiError && err.status === 403 && err.code === 'role' && targetScope === 'org') {
+          throw new Error(`${err.message} To make a private watch list instead, pass scope: "private".`)
+        }
+        throw err
+      }
       const lost = unresolvedMeasures(res)
       const added = ok.filter((b) => !lost.has(b.measure))
       return {
@@ -822,6 +863,7 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
         list: {
           id,
           name,
+          ...(inOrg ? { scope: targetScope === 'org' ? 'team' : 'private' } : {}),
           goals,
           bills: added.map((b) => ({ bill: b.measure, session_code: b.session, title: b.title, open_in_app: appBill(b.session, b.measure) })),
           open_in_app: appList(id),
@@ -842,7 +884,7 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
       'name (from list_watch_lists). Bills are checked first; any StateGov cannot find are left off and listed in ' +
       'not_added. Call it only when the person asked to add these bills.',
     inputSchema: {
-      list: z.string().trim().min(1).max(200).describe('The list id (my-...) or its name'),
+      list: z.string().trim().min(1).max(200).describe('The list id or its name (from list_watch_lists)'),
       bills: billsArg('Bills to add, like "HB1001" or "2025R:SB12"', 1),
       session_code: sessionArg,
     },
@@ -880,7 +922,7 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
       "THIS CHANGES one of the signed-in person's own watch lists: it takes bills off it. Name the list by its id " +
       'or name (from list_watch_lists). Call it only when the person asked to remove these bills.',
     inputSchema: {
-      list: z.string().trim().min(1).max(200).describe('The list id (my-...) or its name'),
+      list: z.string().trim().min(1).max(200).describe('The list id or its name (from list_watch_lists)'),
       bills: billsArg('Bills to take off, like "HB1001" or "2025R:SB12"', 1),
     },
     run: async (a, signal, ctx) => {
@@ -942,7 +984,7 @@ export const MEMBER_TOOL_DEFS: ReadonlyArray<ToolDef> = [
       if (existing) {
         return { following: true, already: true, committee: { committee_id: id, name: existing.committee_name ?? name }, _cite: { committees: [id] } }
       }
-      const g = groups.find((x) => x.id === FOLLOWING_GROUP) ?? { id: FOLLOWING_GROUP, label: 'Following', items: [] }
+      const g: FollowGroup = groups.find((x) => x.id === FOLLOWING_GROUP) ?? { id: FOLLOWING_GROUP, label: 'Following', items: [] }
       const body: Record<string, unknown> = {
         label: g.label?.trim() || 'Following',
         items: [...g.items.map(asInput), { type: 'committee', committee_id: id, label: name, jurisdiction: 'AR' }],
