@@ -102,6 +102,14 @@ const CORS_HEADERS: Record<string, string> = {
   'access-control-max-age': '86400',
 }
 
+function applySecurityHeaders(res: ServerResponse): void {
+  res.setHeader('strict-transport-security', 'max-age=63072000; includeSubDomains')
+  res.setHeader('x-content-type-options', 'nosniff')
+  res.setHeader('x-frame-options', 'DENY')
+  res.setHeader('referrer-policy', 'no-referrer')
+  res.setHeader('content-security-policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+}
+
 function applyCors(res: ServerResponse): void {
   for (const [name, value] of Object.entries(CORS_HEADERS)) res.setHeader(name, value)
 }
@@ -927,6 +935,7 @@ export function createStatelegMcpHandler(
       try {
         const url = new URL(req.url ?? '/', `http://localhost:${port}`)
         applyCors(res)
+        applySecurityHeaders(res)
 
         // Preflight carries no credential by definition — a browser sends the
         // Authorization header only on the actual request.

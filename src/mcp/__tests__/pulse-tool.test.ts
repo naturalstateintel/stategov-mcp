@@ -454,10 +454,11 @@ describe('get_today_pulse jurisdiction and cursor', () => {
     expect(result.recent_hearings).toEqual({ available: false, reason: expect.stringMatching(/TX.*not a jurisdiction/i) })
     expect(paths().some((p) => p === '/api/hearings' || p === '/api/modules/media/hearings')).toBe(false)
     // Schema rejects TX and accepts AR, MS, ALL case-insensitively.
-    expect(PULSE_TOOL_DEF.inputSchema.jurisdiction.safeParse('TX').success).toBe(false)
-    expect(PULSE_TOOL_DEF.inputSchema.jurisdiction.safeParse('ar').success).toBe(true)
-    expect(PULSE_TOOL_DEF.inputSchema.jurisdiction.safeParse('MS').success).toBe(true)
-    expect(PULSE_TOOL_DEF.inputSchema.jurisdiction.safeParse('all').success).toBe(true)
+    const jurisdictionSchema = PULSE_TOOL_DEF.inputSchema.jurisdiction as unknown as { safeParse: (v: unknown) => { success: boolean } }
+    expect(jurisdictionSchema.safeParse('TX').success).toBe(false)
+    expect(jurisdictionSchema.safeParse('ar').success).toBe(true)
+    expect(jurisdictionSchema.safeParse('MS').success).toBe(true)
+    expect(jurisdictionSchema.safeParse('all').success).toBe(true)
   })
 
   it('passes cursor through to the firm change feed for draining bursts', async () => {

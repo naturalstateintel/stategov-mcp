@@ -2,3 +2,8 @@ allowBuilds:
   esbuild: true
 onlyBuiltDependencies:
   - esbuild
+
+overrides:
+  hono: "4.13.27"
+  "@hono/node-server": "2.1.13"
+  cross-spawn: "7.1.2"

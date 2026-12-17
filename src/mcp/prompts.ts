@@ -414,10 +414,10 @@ export type PromptDef = {
 
 type Entry = PromptDef & { register: (server: McpServer) => void }
 
-function entry<S extends z.ZodRawShape>(
+function entry<S extends Record<string, z.ZodType>>(
   def: Omit<PromptDef, 'arguments'>,
   argsSchema: S,
-  build: (args: z.objectOutputType<S, z.ZodTypeAny>) => string,
+  build: (args: z.infer<z.ZodObject<S>>) => string,
 ): Entry {
   const args = Object.entries(argsSchema).map(([name, schema]) => ({ name, required: !schema.isOptional() }))
   return {
@@ -428,7 +428,7 @@ function entry<S extends z.ZodRawShape>(
       // The SDK's callback type is conditional on the shape, which TypeScript
       // cannot resolve for a generic `S`; the zod schema above is what parses
       // the arguments, so the cast only restates what the SDK guarantees.
-      const callback = ((a: z.objectOutputType<S, z.ZodTypeAny>) => userMessage(build(a))) as unknown as PromptCallback<S>
+      const callback = ((a: z.infer<z.ZodObject<S>>) => userMessage(build(a))) as unknown as PromptCallback<S>
       server.registerPrompt(def.name, { title: def.title, description: def.description, argsSchema }, callback)
     },
   }

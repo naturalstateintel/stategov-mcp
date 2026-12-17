@@ -2915,7 +2915,7 @@ describe('get_bill_version_diff (amendments scope, story 3.3)', () => {
   it('declares both doc ids as REQUIRED integers (the substrate 422s otherwise)', () => {
     const def = TOOL_DEFS.find((d) => d.name === 'get_bill_version_diff')!
     for (const key of ['from_doc', 'to_doc'] as const) {
-      const schema: z.ZodTypeAny = def.inputSchema[key]
+      const schema = def.inputSchema[key] as unknown as z.ZodType
       expect(schema.safeParse(undefined).success, `${key} must be required`).toBe(false)
       expect(schema.safeParse(1.5).success, `${key} must be an integer`).toBe(false)
       expect(schema.safeParse(0).success, `${key} must be positive`).toBe(false)
@@ -6347,9 +6347,10 @@ describe('get_hearing_ingestion_shape (story 3.5)', () => {
     // SCHEMA. Driving the handler with `undefined` would prove nothing about
     // the wire, because that call cannot happen there.
     const schema = TOOL_DEFS.find((d) => d.name === TOOL)!.inputSchema
-    expect(schema.hearing_ref.safeParse('').success).toBe(false)
-    expect(schema.hearing_ref.safeParse(undefined).success).toBe(false)
-    expect(schema.hearing_ref.safeParse('h-9').success).toBe(true)
+    const hearingRef = schema.hearing_ref as unknown as z.ZodType
+    expect(hearingRef.safeParse('').success).toBe(false)
+    expect(hearingRef.safeParse(undefined).success).toBe(false)
+    expect(hearingRef.safeParse('h-9').success).toBe(true)
   })
 
   it.each([
