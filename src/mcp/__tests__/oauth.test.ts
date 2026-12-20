@@ -176,12 +176,39 @@ describe('register', () => {
     })
   })
 
-  it('rate limits by IP', async () => {
+  it('rate limits by X-Real-IP with Retry-After and enforces a global cap', async () => {
     answers['POST /v1/oauth/clients'] = { status: 201, body: {} }
-    for (let i = 0; i < 20; i++) {
-      await fetch(`${mcpUrl}/oauth/register`, { method: 'POST', body: '{}' })
+    for (let i = 0; i < 5; i++) {
+      const ok = await fetch(`${mcpUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'x-real-ip': '203.0.113.10', 'x-forwarded-for': `198.51.100.${i}` },
+        body: '{}',
+      })
+      expect(ok.status).toBe(201)
     }
-    expect((await fetch(`${mcpUrl}/oauth/register`, { method: 'POST', body: '{}' })).status).toBe(429)
+    const blocked = await fetch(`${mcpUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '203.0.113.10', 'x-forwarded-for': '198.51.100.99' },
+      body: '{}',
+    })
+    expect(blocked.status).toBe(429)
+    expect(blocked.headers.get('retry-after')).toBe('3600')
+
+    // Distinct IPs still hit the global hourly ceiling (30 total across all IPs).
+    for (let i = 0; i < 25; i++) {
+      const ok = await fetch(`${mcpUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'x-real-ip': `203.0.113.${20 + i}` },
+        body: '{}',
+      })
+      expect(ok.status).toBe(201)
+    }
+    const globalBlocked = await fetch(`${mcpUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '203.0.113.250' },
+      body: '{}',
+    })
+    expect(globalBlocked.status).toBe(429)
   })
 })
 

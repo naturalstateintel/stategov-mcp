@@ -135,7 +135,16 @@ export function resetOAuthLimitsForTesting(): void {
   windows.clear()
 }
 
+export const OAUTH_REGISTER_IP_LIMIT = 5
+export const OAUTH_REGISTER_GLOBAL_LIMIT = 30
+export const OAUTH_REGISTER_WINDOW_MS = 60 * 60_000
+
+/** Prefer Railway edge X-Real-IP (non-spoofable on railway-hikari), then rightmost XFF, then socket peer. */
 function clientIp(req: IncomingMessage): string {
+  const realIp = req.headers['x-real-ip']
+  const rawReal = Array.isArray(realIp) ? realIp[0] : realIp
+  const trimmedReal = rawReal?.split(',')[0]?.trim()
+  if (trimmedReal) return trimmedReal
   const forwarded = req.headers['x-forwarded-for']
   const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded
   const last = raw?.split(',').pop()?.trim()
@@ -541,8 +550,16 @@ export async function handleOAuthRequest(
       sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' })
       return true
     }
-    if (!allow(`register:${ip}`, 20, 60 * 60_000)) {
-      oauthError(res, 429, 'temporarily_unavailable', 'too many registrations, try again later')
+    if (
+      !allow(`register:${ip}`, OAUTH_REGISTER_IP_LIMIT, OAUTH_REGISTER_WINDOW_MS) ||
+      !allow('register:global', OAUTH_REGISTER_GLOBAL_LIMIT, OAUTH_REGISTER_WINDOW_MS)
+    ) {
+      sendJson(
+        res,
+        429,
+        { error: 'temporarily_unavailable', error_description: 'too many registrations, try again later' },
+        { 'retry-after': String(Math.ceil(OAUTH_REGISTER_WINDOW_MS / 1000)) },
+      )
       return true
     }
     const params = await readParams(req)
