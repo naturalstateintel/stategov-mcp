@@ -3772,7 +3772,7 @@ describe('get_recent_changes (firm feed)', () => {
   const WATCHING = { bills: 2, committees: 1, topics: 1, hearings: 0, total: 4 }
 
   it('reads the firm feed for the context firm, never the per-user feed', async () => {
-    const h = captureHandlers({ firmKey: 'tenant-a', meToken: 'user-token' })
+    const h = captureHandlers({ ...FIRM_PERSON, firmKey: 'org:org_testfirm', meToken: 'user-token' })
     mocks.listFirmChanges.mockResolvedValue({
       watching: WATCHING,
       events: [],
@@ -3783,7 +3783,7 @@ describe('get_recent_changes (firm feed)', () => {
       await h.get_recent_changes({ since: '2026-10-01', bill_id: 'HB1', types: ['topic_match'] }, {}),
     )
     expect(mocks.listFirmChanges).toHaveBeenCalledWith(
-      'tenant-a',
+      'org:org_testfirm',
       expect.objectContaining({
         since: '2026-10-01',
         bill_id: 'HB1',
@@ -3791,6 +3791,7 @@ describe('get_recent_changes (firm feed)', () => {
         limit: 100,
       }),
       undefined,
+      FIRM_PERSON.clerkUserId,
     )
     expect(mocks.listDiffEvents).not.toHaveBeenCalled()
     expect(res.connected).toBe(true)
@@ -3798,7 +3799,7 @@ describe('get_recent_changes (firm feed)', () => {
   })
 
   it('ignores any firm a client names in the tool arguments', async () => {
-    const h = captureHandlers({ firmKey: 'tenant-a' })
+    const h = captureHandlers({ ...FIRM_PERSON, firmKey: 'org:org_testfirm' })
     mocks.listFirmChanges.mockResolvedValue({
       watching: WATCHING,
       events: [],
@@ -3806,11 +3807,11 @@ describe('get_recent_changes (firm feed)', () => {
       has_more: false,
     } as any)
     await h.get_recent_changes({ firmKey: 'tenant-b', tenant_key: 'tenant-b' } as any, {})
-    expect(mocks.listFirmChanges).toHaveBeenCalledWith('tenant-a', expect.any(Object), undefined)
+    expect(mocks.listFirmChanges).toHaveBeenCalledWith('org:org_testfirm', expect.any(Object), undefined, FIRM_PERSON.clerkUserId)
   })
 
   it('says plainly when the firm has no watch list yet', async () => {
-    const h = captureHandlers({ firmKey: 'tenant-a' })
+    const h = captureHandlers({ ...FIRM_PERSON, firmKey: 'org:org_testfirm' })
     mocks.listFirmChanges.mockResolvedValue({
       watching: { bills: 0, committees: 0, topics: 0, hearings: 0, total: 0 },
       events: [],
@@ -3827,7 +3828,7 @@ describe('get_recent_changes (firm feed)', () => {
 
   it('says the feed is off, with no email claim, when the feed secret is missing', async () => {
     mocks.firmFeedConfigured.mockReturnValue(false)
-    const h = captureHandlers({ firmKey: 'tenant-a' })
+    const h = captureHandlers({ ...FIRM_PERSON, firmKey: 'org:org_testfirm' })
     const raw = await h.get_recent_changes({}, {})
     const res = payload(raw)
     expect(res.connected).toBe(false)
@@ -3842,7 +3843,7 @@ describe('get_recent_changes (firm feed)', () => {
       expect(ids).toEqual(['wl-1'])
       return Promise.resolve(new Map([['wl-1', 'Medicaid']]))
     })
-    const h = captureHandlers({ firmKey: 'tenant-a', watchlistNames })
+    const h = captureHandlers({ ...FIRM_PERSON, firmKey: 'org:org_testfirm', watchlistNames })
     mocks.listFirmChanges.mockResolvedValue({
       watching: WATCHING,
       events: [
@@ -3907,7 +3908,7 @@ describe('get_recent_changes (firm feed)', () => {
 
   it('still answers when the watch list name lookup fails', async () => {
     const h = captureHandlers({
-      firmKey: 'tenant-a',
+      ...FIRM_PERSON, firmKey: 'org:org_testfirm',
       watchlistNames: () => Promise.reject(new Error('db down')),
     })
     mocks.listFirmChanges.mockResolvedValue({

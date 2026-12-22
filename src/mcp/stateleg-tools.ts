@@ -321,6 +321,7 @@ export interface StatelegToolContext {
    * argument, because it is the whole tenant boundary for that tool.
    */
   firmKey?: string
+  privateFeedDenied?: boolean
   /**
    * Names for the firm's watch lists, keyed by id. Injected so this module
    * stays DB-free; the transport scopes the lookup to `firmKey`'s tenant.
@@ -1840,6 +1841,7 @@ async function firmRecentChanges(
       since,
     },
     signal,
+    ctx?.clerkUserId,
   )
 
   if (res.watching.total === 0) {
@@ -2939,6 +2941,9 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       // its members. `firmKey` comes only from the server-resolved principal
       // (the credential's subscription → tenant link), so one firm's
       // credential can never name another firm's feed.
+      if (ctx?.privateFeedDenied) {
+        return { connected: false, detail: 'Reconnect with an individual organization account.' }
+      }
       if (ctx?.firmKey) return firmRecentChanges(ctx.firmKey, a, signal, ctx)
 
       // Legacy single-user path (/me/diff-events), for a deploy that injects a

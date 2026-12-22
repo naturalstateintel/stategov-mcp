@@ -1,18 +1,4 @@
-/**
- * Server-only client for the substrate's FIRM change feed
- * (`GET /api/tenants/{tenant_key}/changes`, platform-api `api/tenant_changes.py`).
- *
- * A firm's watch list is shared by everyone in its Clerk org and lives in the
- * substrate under the app tenant id (`tenants.id`, the same key
- * `stategov-watch-sync.ts` pushes). The MCP reads it with a dedicated
- * READ-ONLY secret, `STATELEG_FEED_TOKEN` (the substrate's TENANT_FEED_TOKEN),
- * and never with the write-capable sync token.
- *
- * The secret does not name a tenant, so the CALLER owns isolation: the tenant
- * key passed here must come from the server-resolved MCP principal, never
- * from a header or a tool argument.
- */
-import { cachedJsonRead, readCacheKey } from './read-cache'
+/** Private reads bypass the shared cache. Platform authorizes each request. */
 import { statelegBase } from './stateleg-api'
 
 export const FIRM_FEED_TOKEN_HEADER = 'x-stateleg-feed-token'
@@ -80,9 +66,9 @@ export async function listFirmChanges(
   tenantKey: string,
   params: FirmChangesParams = {},
   signal?: AbortSignal,
+  actor?: string,
 ): Promise<FirmChangesResponse> {
-  const token = feedToken()
-  if (!token) throw new Error('firm change feed is not configured (STATELEG_FEED_TOKEN)')
+  const headers = feedHeaders(tenantKey, actor)
   const qs = new URLSearchParams()
   if (params.cursor) qs.set('cursor', params.cursor)
   if (params.limit != null) qs.set('limit', String(params.limit))
@@ -92,24 +78,19 @@ export async function listFirmChanges(
   const s = qs.toString()
   const path = `/api/tenants/${encodeURIComponent(tenantKey)}/changes${s ? `?${s}` : ''}`
   const url = `${statelegBase()}${path}`
-  // Firm cache, keyed on the tenant AND the full query (the URL carries both, and
-  // the tenant is named again so the boundary is explicit). Never the token.
-  return cachedJsonRead<FirmChangesResponse>(
-    'firm',
-    readCacheKey('firm-changes', tenantKey, url),
-    async (upstream) => {
-      const res = await fetch(url, {
-        headers: { accept: 'application/json', [FIRM_FEED_TOKEN_HEADER]: token },
-        cache: 'no-store',
-        signal: upstream,
-      })
-      if (!res.ok) {
-        const body = await res.text().catch(() => '')
-        // The path carries only the tenant uuid, never the secret.
-        throw new Error(`stateleg firm feed → ${res.status}: ${body.slice(0, 200) || res.statusText}`)
-      }
-      return res
-    },
-    signal,
-  )
+  const res = await fetch(url, { headers, signal, cache: 'no-store', redirect: 'error' })
+  if (!res.ok) throw new Error(`firm feed answered ${res.status}`)
+  return await res.json() as FirmChangesResponse
+}
+
+export function feedHeaders(tenantKey: string, actor?: string) {
+  if (!tenantKey.startsWith('org:org_') || !actor?.startsWith('user_') || !feedToken()) {
+    throw new Error('An individual organization credential is required')
+  }
+  return {
+    accept: 'application/json',
+    [FIRM_FEED_TOKEN_HEADER]: feedToken(),
+    'x-stategov-acting-org': tenantKey.slice(4),
+    'x-stategov-acting-user': actor,
+  }
 }

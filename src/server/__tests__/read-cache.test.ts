@@ -251,8 +251,8 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
-const TENANT_A = '11111111-1111-4111-8111-111111111111'
-const TENANT_B = '22222222-2222-4222-8222-222222222222'
+const TENANT_A = 'org:org_aaaaaaaaaaaa'
+const TENANT_B = 'org:org_bbbbbbbbbbbb'
 
 function feedFor(tenant: string) {
   return {
@@ -336,40 +336,40 @@ describe('substrate clients through the read cache', () => {
   })
 
   it('never shares a firm feed entry between tenants', async () => {
-    const a1 = await listFirmChanges(TENANT_A, { limit: 20 })
-    const b1 = await listFirmChanges(TENANT_B, { limit: 20 })
+    const a1 = await listFirmChanges(TENANT_A, { limit: 20 }, undefined, 'user_testmember')
+    const b1 = await listFirmChanges(TENANT_B, { limit: 20 }, undefined, 'user_testmember')
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(a1.events[0].payload.owner).toBe(TENANT_A)
     expect(b1.events[0].payload.owner).toBe(TENANT_B)
 
-    // Each tenant's repeat is served from its own entry.
-    const a2 = await listFirmChanges(TENANT_A, { limit: 20 })
-    const b2 = await listFirmChanges(TENANT_B, { limit: 20 })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // Reauthorize even an identical repeat after a possible scope change.
+    const a2 = await listFirmChanges(TENANT_A, { limit: 20 }, undefined, 'user_testmember')
+    const b2 = await listFirmChanges(TENANT_B, { limit: 20 }, undefined, 'user_testmember')
+    expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(a2.events[0].payload.owner).toBe(TENANT_A)
     expect(b2.events[0].payload.owner).toBe(TENANT_B)
 
     // Any change to the query is a separate entry too.
-    await listFirmChanges(TENANT_A, { limit: 20, since: '2027-01-01' })
-    expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(readCacheStats().firm).toMatchObject({ entries: 3, hits: 2 })
+    await listFirmChanges(TENANT_A, { limit: 20, since: '2027-01-01' }, undefined, 'user_testmember')
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    expect(readCacheStats().firm).toMatchObject({ entries: 0, hits: 0 })
   })
 
-  it('never shares watch list names between tenants, and one id set in any order is one entry', async () => {
-    const a = await listWatchlistLabels(TENANT_A, ['l-2', 'l-1'])
-    const b = await listWatchlistLabels(TENANT_B, ['l-1', 'l-2'])
+  it('never shares watch list names between tenants, and reauthorizes every call', async () => {
+    const a = await listWatchlistLabels(TENANT_A, ['l-2', 'l-1'], 'user_testmember')
+    const b = await listWatchlistLabels(TENANT_B, ['l-1', 'l-2'], 'user_testmember')
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(a.get('l-1')).toBe(`${TENANT_A}:l-1`)
     expect(b.get('l-1')).toBe(`${TENANT_B}:l-1`)
-    const again = await listWatchlistLabels(TENANT_A, ['l-1', 'l-2'])
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const again = await listWatchlistLabels(TENANT_A, ['l-1', 'l-2'], 'user_testmember')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(again.get('l-2')).toBe(`${TENANT_A}:l-2`)
   })
 
   it('never caches a failed firm read', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: 'down' }, 503))
-    await expect(listFirmChanges(TENANT_A, {})).rejects.toThrow(/503/)
-    const ok = await listFirmChanges(TENANT_A, {})
+    await expect(listFirmChanges(TENANT_A, {}, undefined, 'user_testmember')).rejects.toThrow(/503/)
+    const ok = await listFirmChanges(TENANT_A, {}, undefined, 'user_testmember')
     expect(ok.events[0].payload.owner).toBe(TENANT_A)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })

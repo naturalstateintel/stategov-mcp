@@ -1434,7 +1434,7 @@ describe('get_recent_changes reads only the credential\'s firm', () => {
     return JSON.parse(JSON.parse(line.slice('data:'.length)).result.content[0].text)
   }
 
-  it('asks the substrate for the linked firm only, and names only its own lists', async () => {
+  it('denies ambiguous legacy tenant credentials even with a supplied personal header', async () => {
     const firmA = randomUUID()
     const firmB = randomUUID()
     await db.insert(tenants).values([
@@ -1475,24 +1475,12 @@ describe('get_recent_changes reads only the credential\'s firm', () => {
       { authorization: `Bearer ${token}`, 'x-stateleg-me-token': 'someone-else' },
     )
     const body = result(res.text)
-    expect(seen).toHaveLength(1)
-    expect(seen[0].url.startsWith(`/api/tenants/${firmA}/changes`)).toBe(true)
-    expect(seen[0].token).toBe(FEED_TOKEN)
-    const out = body.result
-    expect(out.connected).toBe(true)
-    expect(out.events.map((e: { watch_list: string | null }) => e.watch_list)).toEqual([
-      'Firm A list',
-      null,
-    ])
+    expect(seen).toHaveLength(0)
+    expect(body.result.connected).toBe(false)
     expect(res.text).not.toContain(FEED_TOKEN)
   }, 20_000)
 
-  // Production runs in `entitlements` mode, where the principal comes from the
-  // entitlements service and list names come from the substrate. The
-  // hand-issued Lobby Arkansas key answers there with its firm (tenant) link and
-  // no Clerk org or member. That must keep exactly the firm feed and list names
-  // it reads today, and ask the substrate about its own firm only.
-  it('keeps the firm reads of a hand-issued firm key served by the entitlements service', async () => {
+  it('denies private feeds for hand-issued tenant keys in entitlements mode', async () => {
     const firmA = randomUUID()
     const firmB = randomUUID()
     const listA = randomUUID()
@@ -1557,17 +1545,8 @@ describe('get_recent_changes reads only the credential\'s firm', () => {
       )
       const out = result(res.text).result
       expect(calls).toContain('/v1/mcp/authenticate')
-      expect(seen.map((s) => s.url.split('?')[0])).toEqual([
-        `/api/tenants/${firmA}/changes`,
-        '/api/follows/labels',
-      ])
-      expect(new URL(seen[1].url, 'http://x').searchParams.get('tenant')).toBe(firmA)
-      expect(seen.every((s) => !s.url.includes(firmB))).toBe(true)
-      expect(out.connected).toBe(true)
-      expect(out.events.map((e: { watch_list: string | null }) => e.watch_list)).toEqual([
-        'Firm A list',
-        null,
-      ])
+      expect(seen).toHaveLength(0)
+      expect(out.connected).toBe(false)
     } finally {
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value === undefined) delete process.env[key]

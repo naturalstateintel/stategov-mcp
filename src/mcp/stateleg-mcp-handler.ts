@@ -23,11 +23,10 @@
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import { and, eq, inArray } from 'drizzle-orm'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 
 import { getDb } from '../server/db/client.js'
-import { mcpCredentials, watchlists } from '../server/db/schema.js'
+import { mcpCredentials } from '../server/db/schema.js'
 import {
   MCP_CREDENTIAL_HELP_URL,
   MCP_UNAVAILABLE_RETRY_SECONDS,
@@ -331,7 +330,6 @@ export function resetTierWarningsForTesting(): void {
   warnedTierKeys.clear()
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 // platform-api's follow-group id shape (`_GROUP_ID` in api/follows.py) and its
 // per-read cap (`MAX_LABEL_IDS`).
 const GROUP_ID_RE = /^[A-Za-z0-9_.:-]{1,100}$/
@@ -343,32 +341,16 @@ const MAX_LABEL_IDS = 200
 export async function firmWatchlistNames(
   tenantId: string,
   ids: ReadonlyArray<string>,
+  actor?: string,
 ): Promise<ReadonlyMap<string, string>> {
-  if (tenantId.startsWith('org:')) {
-    const groupIds = ids.filter((id) => GROUP_ID_RE.test(id)).slice(0, MAX_LABEL_IDS)
-    return groupIds.length === 0 ? new Map() : listWatchlistLabels(tenantId, groupIds)
-  }
-  // The substrate echoes list ids as free text; a non-uuid would fail the cast.
-  const uuids = ids.filter((id) => UUID_RE.test(id))
-  if (uuids.length === 0) return new Map()
-  // Off Postgres: the core keeps each legacy list id as its follow-group id
-  // and maps the legacy tenant to its Clerk owner.
-  if (entitlementsMode() === 'entitlements') return listWatchlistLabels(tenantId, uuids)
-  const rows = await getDb()
-    .select({ id: watchlists.id, name: watchlists.name })
-    .from(watchlists)
-    .where(and(eq(watchlists.tenantId, tenantId), inArray(watchlists.id, uuids)))
-  return new Map(rows.map((r) => [r.id, r.name]))
+  const groupIds = ids.filter((id) => GROUP_ID_RE.test(id)).slice(0, MAX_LABEL_IDS)
+  return groupIds.length === 0 ? new Map() : listWatchlistLabels(tenantId, groupIds, actor)
 }
 
-/** The core's tenant key for the principal's firm feed. A legacy tenant link
- *  wins; otherwise a credential issued to a Clerk org reads that org's shared
- *  follows (`org:<id>`, platform-api `api/follows.py`). Neither: no firm. */
+/** Shared tenant credentials have no verifiable member. */
 export function firmKeyFor(principal: McpPrincipal): string | undefined {
-  if (principal.clerkUserId && !principal.clerkOrgId) return undefined
-  if (principal.tenantId) return principal.tenantId
-  if (principal.clerkOrgId) return `org:${principal.clerkOrgId}`
-  return undefined
+  if (!principal.clerkUserId || !principal.clerkOrgId || principal.tenantId) return undefined
+  return `org:${principal.clerkOrgId}`
 }
 
 /**
@@ -449,16 +431,15 @@ export function contextFromRequest(
   const firmKey = firmKeyFor(principal)
   return {
     demo,
-    meToken: demo ? undefined : meToken,
-    // The firm whose change feed this credential reads. From the principal
-    // only: the subscription's legacy tenant link, else the core's
-    // `org:<clerk org id>` owner key for a per-person (OAuth) credential.
+    meToken: demo || principal.tenantId || principal.clerkOrgId ? undefined : meToken,
+    // Only an individually identified member gets an organization feed.
     firmKey,
-    watchlistNames: firmKey ? (ids) => firmWatchlistNames(firmKey, ids) : undefined,
+    privateFeedDenied: !!(principal.tenantId || principal.clerkOrgId) && !firmKey,
+    watchlistNames: firmKey ? (ids) => firmWatchlistNames(firmKey, ids, principal.clerkUserId ?? undefined) : undefined,
     // The firm and member the Whip and Clip tools act for. From the principal
     // only, never from tool args. Null on the old hand-issued keys, which then
     // get no firm data and no writes.
-    clerkOrgId: principal.clerkOrgId ?? undefined,
+    clerkOrgId: firmKey ? principal.clerkOrgId ?? undefined : undefined,
     clerkUserId: principal.clerkUserId ?? undefined,
     tier: principal.tier,
     onFeedback: !demo && entitlementsMode() === 'entitlements' ? async (report) => {

@@ -55,9 +55,10 @@ describe('the tool context carries the principal\'s firm and member', () => {
     expect(ctx.firmKey).toBe('org:org_test_firm')
   })
 
-  it('keeps a legacy tenant link ahead of the org', () => {
+  it('denies ambiguous legacy identity', () => {
     const ctx = contextFromRequest(request(), principal({ tenantId: 'tenant-a', clerkOrgId: 'org_test_firm' }))
-    expect(ctx.firmKey).toBe('tenant-a')
+    expect(ctx.firmKey).toBeUndefined()
+    expect(ctx.privateFeedDenied).toBe(true)
   })
 
   it('gives a key with neither no firm feed, whatever the request says', () => {
@@ -77,12 +78,15 @@ describe('watch list names for an org credential', () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ cmvtxisoc41dcm8: 'Serverfarm' })))
     vi.stubGlobal('fetch', fetchMock)
 
-    const ctx = contextFromRequest(request(), principal({ clerkOrgId: 'org_test_firm' }))
+    const ctx = contextFromRequest(request(), principal({ clerkOrgId: 'org_test_firm', clerkUserId: 'user_testmember' }))
     const names = await ctx.watchlistNames!(['cmvtxisoc41dcm8', 'bad id!'])
 
     expect(names.get('cmvtxisoc41dcm8')).toBe('Serverfarm')
     const url = new URL(String((fetchMock.mock.calls[0] as unknown[])[0]))
     expect(url.searchParams.get('tenant')).toBe('org:org_test_firm')
+    expect(fetchMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      headers: expect.objectContaining({ 'x-stategov-acting-user': 'user_testmember', 'x-stategov-acting-org': 'org_test_firm' }),
+    }))
     expect(url.searchParams.get('ids')).toBe('cmvtxisoc41dcm8')
   })
 

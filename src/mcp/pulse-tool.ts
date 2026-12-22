@@ -273,6 +273,7 @@ const CHANGE_FEED_COVERAGE_NOTE =
  * arguments ever reaches it.
  */
 export function pulseFirmKey(ctx: StatelegToolContext | undefined): string | null {
+  if (ctx?.privateFeedDenied) return null
   const firmKey = ctx?.firmKey?.trim()
   if (firmKey) return firmKey
   const org = ctx?.clerkOrgId?.trim()
@@ -324,6 +325,7 @@ async function readChanges(
       ...(args.cursor ? { cursor: args.cursor } : {}),
     },
     signal,
+    ctx?.clerkUserId,
   )
   let events = Array.isArray(res?.events) ? res.events : []
   let hasMore = res?.has_more === true

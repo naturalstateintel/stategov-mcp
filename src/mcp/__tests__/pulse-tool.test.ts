@@ -359,9 +359,9 @@ describe('get_today_pulse for a builder in a firm', () => {
 
   it('reads the firm key from the principal, never from the arguments', async () => {
     standardRoutes()
-    await pulse({ ...BUILDER, firmKey: '33333333-3333-4333-8333-333333333333' }, { tenant_key: 'org:someone_else', firmKey: 'org:someone_else' })
+    await pulse({ ...BUILDER, firmKey: 'org:org_testfirm' }, { tenant_key: 'org:someone_else', firmKey: 'org:someone_else' })
     const feeds = seen.filter((s) => s.url.pathname.includes('/api/tenants/'))
-    expect(feeds.map((s) => s.url.pathname)).toEqual(['/api/tenants/33333333-3333-4333-8333-333333333333/changes'])
+    expect(feeds.map((s) => s.url.pathname)).toEqual(['/api/tenants/org%3Aorg_testfirm/changes'])
     expect(seen.every((s) => !s.url.href.includes('someone_else'))).toBe(true)
   })
 

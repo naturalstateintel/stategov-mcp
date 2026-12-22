@@ -22,7 +22,7 @@ import {
 
 const saved = { ...process.env }
 const fetchMock = vi.fn()
-const TENANT = '18aa1cb2-8cbf-49d1-8666-f66a6c85625c'
+const TENANT = 'org:org_aaaaaaaaaaaa'
 const LIST_A = '0b8a3a8e-6f43-4d5f-9b7e-1c2d3e4f5a6b'
 const LIST_B = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
 
@@ -56,7 +56,7 @@ afterEach(() => {
 describe('watch list names from the core', () => {
   it('asks for the principal tenant and only the requested ids, with the feed token', async () => {
     fetchMock.mockResolvedValue(json({ [LIST_A]: 'Clients', [LIST_B]: 'Tax', other: 'x' }))
-    const names = await listWatchlistLabels(TENANT, [LIST_A, LIST_B])
+    const names = await listWatchlistLabels(TENANT, [LIST_A, LIST_B], 'user_testmember')
     expect([...names]).toEqual([
       [LIST_A, 'Clients'],
       [LIST_B, 'Tax'],
@@ -71,23 +71,23 @@ describe('watch list names from the core', () => {
 
   it('accepts a { labels } envelope', async () => {
     fetchMock.mockResolvedValue(json({ labels: { [LIST_A]: 'Clients' } }))
-    expect([...(await listWatchlistLabels(TENANT, [LIST_A]))]).toEqual([[LIST_A, 'Clients']])
+    expect([...(await listWatchlistLabels(TENANT, [LIST_A], 'user_testmember'))]).toEqual([[LIST_A, 'Clients']])
   })
 
   it('makes no call without the feed token', async () => {
     delete process.env.STATELEG_FEED_TOKEN
-    expect((await listWatchlistLabels(TENANT, [LIST_A])).size).toBe(0)
+    expect((await listWatchlistLabels(TENANT, [LIST_A], 'user_testmember')).size).toBe(0)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('throws on a non-2xx so the tool leaves names empty', async () => {
     fetchMock.mockResolvedValue(json({ error: 'nope' }, 404))
-    await expect(listWatchlistLabels(TENANT, [LIST_A])).rejects.toThrow(/404/)
+    await expect(listWatchlistLabels(TENANT, [LIST_A], 'user_testmember')).rejects.toThrow(/404/)
   })
 
   it('routes firmWatchlistNames to the core, never the database', async () => {
     fetchMock.mockResolvedValue(json({ [LIST_A]: 'Clients' }))
-    const names = await firmWatchlistNames(TENANT, [LIST_A, 'not-a-uuid'])
+    const names = await firmWatchlistNames(TENANT, [LIST_A, 'not a group id!'], 'user_testmember')
     expect(names.get(LIST_A)).toBe('Clients')
     expect(new URL(String(fetchMock.mock.calls[0][0])).searchParams.get('ids')).toBe(LIST_A)
   })
