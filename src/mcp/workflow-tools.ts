@@ -89,6 +89,8 @@ export const EXCERPT_CHARS = 1500
 
 /** Each upstream read gets this long before it is reported as not answering. */
 export const WORKFLOW_READ_TIMEOUT_MS = 8_000
+// The optional Code comparison should not hold up an otherwise complete bill.
+export const CODE_CONTEXT_TIMEOUT_MS = 4_000
 
 const LEGISLATURE_TZ = 'America/Chicago'
 const JURISDICTION = 'AR'
@@ -165,22 +167,22 @@ function records(value: unknown): Array<Record<string, unknown>> {
   return Array.isArray(value) ? value.map(asRecord).filter((r): r is Record<string, unknown> => r !== null) : []
 }
 
-type Read<T> = { ok: true; value: T } | { ok: false; reason: string }
+type Read<T> = { ok: true; value: T } | { ok: false; reason: string; timedOut?: true }
 
 /**
  * One upstream read against its own timeout. A failure is a reason, never a
  * throw, so one slow record cannot fail the page. The caller's own abort still
  * propagates: a cancelled request is not a failed read.
  */
-async function bounded<T>(label: string, signal: AbortSignal | undefined, read: (signal: AbortSignal) => Promise<T>): Promise<Read<T>> {
-  const timeout = AbortSignal.timeout(WORKFLOW_READ_TIMEOUT_MS)
+async function bounded<T>(label: string, signal: AbortSignal | undefined, read: (signal: AbortSignal) => Promise<T>, timeoutMs = WORKFLOW_READ_TIMEOUT_MS): Promise<Read<T>> {
+  const timeout = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
     return { ok: true, value: await read(combined) }
   } catch (err) {
     if (signal?.aborted) throw signal.reason ?? err
     if (timeout.aborted) {
-      return { ok: false, reason: `StateGov ${label} did not answer within ${WORKFLOW_READ_TIMEOUT_MS / 1000} seconds; try again shortly.` }
+      return { ok: false, timedOut: true, reason: `StateGov ${label} did not answer within ${timeoutMs / 1000} seconds; try again shortly.` }
     }
     return { ok: false, reason: `StateGov ${label} is not answering right now; try again shortly.` }
   }
@@ -987,7 +989,7 @@ async function runStatutoryContext(a: Record<string, unknown>, signal: AbortSign
   const [billRead, contextRead] = await Promise.all([
     // getVisibleBill: a hidden bill fails this read, so its code context is never returned either.
     bounded('bill record', signal, (s) => getVisibleBill(measure, session, s, JURISDICTION)),
-    bounded('Arkansas Code context', signal, (s) => getBillCodeContext(measure, session, s, JURISDICTION)),
+    bounded('Arkansas Code context', signal, (s) => getBillCodeContext(measure, session, s, JURISDICTION), CODE_CONTEXT_TIMEOUT_MS),
   ])
   signal?.throwIfAborted()
   if (!billRead.ok) throw new Error(`StateGov could not read ${measure} of session ${session}. ${billRead.reason}`)
@@ -1009,7 +1011,9 @@ async function runStatutoryContext(a: Record<string, unknown>, signal: AbortSign
   }
   const answer = (codeContext: unknown) => ({ jurisdiction: JURISDICTION, bill: billOut, code_context: codeContext, coverage_note: STATUTORY_COVERAGE_NOTE })
 
-  if (!contextRead.ok) return answer(absent(contextRead.reason))
+  if (!contextRead.ok) {
+    return answer({ ...absent(contextRead.reason), ...(contextRead.timedOut && { timed_out: true }) })
+  }
   const context = asRecord(contextRead.value) as BillCodeContext | null
   if (!context || !Array.isArray(context.blocks)) {
     return answer(absent('StateGov holds no Arkansas Code context for this bill yet.'))

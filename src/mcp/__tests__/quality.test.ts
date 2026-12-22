@@ -39,3 +39,20 @@ it('keeps internal observations and reports out of the product backlog and rejec
   })
   expect(() => qualityReport({ ...base, groups: [row] })).toThrow()
 })
+
+it('counts context availability independently of timeouts and older unclassified rows', () => {
+  const tool = 'get_bill_statutory_context'
+  const row = { traffic: 'other', tool, intent: null, signal: 'partial', calls: 1, subscriptions: 1,
+    issue: null, impact: null, need: null, p95Ms: 50 }
+  expect(resultSignal(tool, { code_context: { available: false } })).toBe('partial')
+  expect(resultSignal(tool, { code_context: { available: true } })).toBe('returned')
+  const summary = { start: '2026-11-30T00:00:00Z', end: '2026-12-07T00:00:00Z' }
+  const report = qualityReport({ ...summary, groups: [
+    { ...row, signal: 'returned', diagnostic: null },
+    { ...row, signal: 'returned', diagnostic: 'context_available', calls: 5 },
+    { ...row, diagnostic: 'context_unavailable' }, { ...row, diagnostic: 'context_timeout', p95Ms: 4000 },
+  ] })
+  expect(report.other).toMatchObject({ calls: 8, bySignal: { returned: 6, partial: 2 },
+    byDiagnostic: { context_available: 5, context_unavailable: 1, context_timeout: 1 } })
+  expect(() => qualityReport({ ...summary, groups: [{ ...row, diagnostic: 'arbitrary text' }] })).toThrow()
+})

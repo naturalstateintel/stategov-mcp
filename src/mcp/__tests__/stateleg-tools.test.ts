@@ -103,6 +103,7 @@ vi.mock('../../server/stateleg-api', async (importOriginal) => {
   StatelegHttpError: actual.StatelegHttpError,
   isBillRef: actual.isBillRef,
   assertBillRef: actual.assertBillRef,
+  canonicalBillRef: actual.canonicalBillRef,
   billPath: actual.billPath,
   billDiffPath: actual.billDiffPath,
   billNotFoundError: actual.billNotFoundError,

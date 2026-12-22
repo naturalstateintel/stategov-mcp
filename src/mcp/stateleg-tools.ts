@@ -30,11 +30,13 @@
 import { demoAllows } from './demo-policy'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { intentField, registerFeedback, resultSignal, type FeedbackSink, type Quality } from './quality'
+import { intentField, registerFeedback, resultDiagnostic, resultSignal, type FeedbackSink, type Quality } from './quality'
 
 import type { BillDiffUnavailableReason } from '../server/stateleg-api'
 import {
   INVALID_BILL_REF_MESSAGE,
+  StatelegHttpError,
+  canonicalBillRef,
   billDiffPath,
   billIsHidden,
   billPath,
@@ -140,7 +142,7 @@ import { FIRM_TOOL_DEFS, stripInternal } from './firm-tools'
 import { ALERT_TOOL_DEFS } from './alert-tools'
 import { MEMBER_TOOL_DEFS } from './member-tools'
 import { PULSE_TOOL_DEF } from './pulse-tool'
-import { WORKFLOW_TOOL_DEFS } from './workflow-tools'
+import { WORKFLOW_TOOL_DEFS, normalizeSession } from './workflow-tools'
 import { getVisibleBill, listVisibleBills, readVisibleBillRoute } from './bill-visibility'
 
 /**
@@ -1966,8 +1968,13 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
       bill_id: billIdArg(),
       session_code: z.string().optional().describe("ArkLeg session code, e.g. '2025R'"),
     },
-    run: (a, signal) =>
-      getVisibleBill(a.bill_id as string, a.session_code as string | undefined, signal),
+    run: (a, signal) => {
+      const bill = canonicalBillRef(a.bill_id)
+      if (a.session_code === undefined) return getVisibleBill(bill, undefined, signal)
+      const session = normalizeSession(a.session_code)
+      if (!session) throw new Error('session_code must be a session code like 2027R.')
+      return getVisibleBill(bill, session, signal)
+    },
     // One entry for the measure. The amendment PDFs on the payload are not
     // separate source records here — the bill IS what was asked for, and
     // `source_type: 'amendment'` belongs to story 3.3, not to this contract.
@@ -2787,13 +2794,19 @@ export const TOOL_DEFS: ReadonlyArray<Readonly<ToolDef>> = [
     description:
       'Resolve a committee name (as seen on the calendar/agenda) to its canonical ' +
       'committee_id. Call this first to get the committee_id for ' +
-      'get_committee_agenda_changes. 404s if the name does not match a known committee — ' +
-      'try the official committee name.',
+      'get_committee_agenda_changes. If matched is false, retry with the official committee name.',
     inputSchema: {
       name: z.string().min(1).describe('Committee name, e.g. "House Public Health"'),
     },
-    run: (a, signal) => resolveCommitteeAlias(a.name as string, signal),
-    provenance: (data) => committeeEntries('resolve_committee', data),
+    run: async (a, signal) => {
+      try {
+        return await resolveCommitteeAlias(a.name as string, signal)
+      } catch (err) {
+        if (!(err instanceof StatelegHttpError && err.lookupMiss === 'committee')) throw err
+        return { matched: false, reason: 'No matching committee. Retry with the official committee name.' }
+      }
+    },
+    provenance: (data) => asRecord(data)?.matched === false ? [] : committeeEntries('resolve_committee', data),
   },
   {
     name: 'get_committee_agenda_changes',
@@ -4522,6 +4535,7 @@ export function registerStatelegTools(
         const { intent, ...input } = (args ?? {}) as Record<string, unknown>
         let separateId = false
         let signal: Quality['signal'] = 'failed'
+        let diagnostic: Quality['diagnostic']
         let text: string
         let failed = false
         try {
@@ -4543,23 +4557,28 @@ export function registerStatelegTools(
           text = JSON.stringify({ result, provenance }, null, 2)
           if (id) {
             separateId = result === value
-            signal = resultSignal(def.name, value)
+            diagnostic = resultDiagnostic(def.name, value)
+            signal = resultSignal(def.name, value, diagnostic)
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
+          if (id && def.name === 'get_bill') {
+            const http = err instanceof StatelegHttpError ? err : undefined
+            const invalid = !isBillRef(input.bill_id) ||
+              (input.session_code !== undefined && !normalizeSession(input.session_code))
+            if (invalid || http?.status === 400 || http?.status === 422) diagnostic = 'invalid_reference'
+            else diagnostic = http?.lookupMiss === 'bill' ? 'bill_not_found' : 'upstream_failure'
+          } else if (id && def.name === 'resolve_committee') {
+            diagnostic = 'upstream_failure'
+          }
           text = `Tool "${def.name}" failed: ${msg}`
           if (id) text += '\nfeedback_id: ' + id
           failed = true
         }
-        // `service_unavailable` is the only honest member of the closed code
-        // set for a tool that threw: `mcp_usage_outcome_ck` forbids a rejection
-        // without a code, and an upstream failure is what that code means. It
-        // is BROADER than the truth — a substrate 404 for a bill that does not
-        // exist lands here too — because the set has no caller-fault member
-        // yet; splitting it is the Epic 3 envelope work. The caller-facing text
-        // is deliberately unchanged either way.
+        // The usage ledger has a closed error vocabulary. Keep the more specific
+        // diagnosis in quality metadata, independent of quota and billing.
         const quality = id ? {
-          id, signal, intent: intent as Quality['intent'], runtimeMs: Math.round(performance.now() - started),
+          id, signal, ...(diagnostic && { diagnostic }), intent: intent as Quality['intent'], runtimeMs: Math.round(performance.now() - started),
         } : undefined
         await meter(failed ? { outcome: 'rejected', errorCode: 'service_unavailable' } : { outcome: 'ok' }, quality)
         // Preserve the existing first JSON block even for bare arrays.

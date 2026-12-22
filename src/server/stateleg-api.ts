@@ -56,6 +56,7 @@ export class StatelegHttpError extends Error {
     readonly status: number,
     readonly path: string,
     message: string,
+    readonly lookupMiss?: 'bill' | 'committee',
   ) {
     super(message)
     this.name = 'StatelegHttpError'
@@ -64,7 +65,23 @@ export class StatelegHttpError extends Error {
 
 /** The error `get` throws for `status` on `path`, body cut the same way. */
 function httpError(path: string, status: number, body: string, statusText = ''): StatelegHttpError {
-  return new StatelegHttpError(status, path, `stateleg ${path} → ${status}: ${body.slice(0, 200) || statusText}`)
+  // A missing route (including a proxy 404) is not a confirmed lookup miss.
+  let miss: StatelegHttpError['lookupMiss']
+  if (status === 404) {
+    try {
+      const detail = JSON.parse(body)?.detail
+      const bill = /^\/api\/bills\/([^/?]+)(?:\?|$)/.exec(path)
+      if (bill && detail === `Bill ${decodeURIComponent(bill[1])} not found`) {
+        miss = 'bill'
+        // Keep FastAPI's response byte-identical to the local visibility refusal.
+        body = JSON.stringify({ detail })
+      } else if (path.startsWith('/api/committees/resolve-alias?') &&
+          typeof detail === 'string' && detail.startsWith('no alias for ')) {
+        miss = 'committee'
+      }
+    } catch { /* non-JSON error response */ }
+  }
+  return new StatelegHttpError(status, path, `stateleg ${path} → ${status}: ${body.slice(0, 200) || statusText}`, miss)
 }
 
 /**
@@ -199,6 +216,12 @@ export function isBillRef(raw: unknown): raw is string {
 export function assertBillRef(raw: unknown): string {
   if (!isBillRef(raw)) throw new Error(INVALID_BILL_REF_MESSAGE)
   return raw.trim()
+}
+
+// Validate before compacting punctuation so invalid path segments stay invalid.
+export function canonicalBillRef(raw: unknown): string {
+  const ref = assertBillRef(raw)
+  return UUID_REF_RE.test(ref) ? ref : normalizeMeasureRef(ref)
 }
 
 /** `/api/bills/{id}{suffix}?session_code=&jurisdiction=` for a checked id. */

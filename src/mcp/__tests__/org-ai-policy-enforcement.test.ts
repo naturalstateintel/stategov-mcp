@@ -683,6 +683,6 @@ describe('hosted feedback over Streamable HTTP', () => {
     expect(reports[0]).toMatchObject({ outcome: 'ok', quality: { signal: 'unavailable' } })
     const failure = await post(rpc('tools/call', { name: 'get_bill', arguments: { bill_id: 'HB9876' } }))
     expect(failure.text).toContain('feedback_id')
-    expect(reports[1]).toMatchObject({ outcome: 'rejected', quality: { signal: 'failed' } })
+    expect(reports[1]).toMatchObject({ outcome: 'rejected', quality: { signal: 'failed', diagnostic: 'upstream_failure' } })
   })
 })

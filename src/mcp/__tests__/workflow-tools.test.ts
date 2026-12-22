@@ -945,3 +945,112 @@ describe('workflow tools read team, private, promoted and carried-over UUID watc
     expect(privRes.result.watch_list).toMatchObject({ id: 'priv-local', name: 'My Private', bills_watched: 1 })
   })
 })
+
+describe('hosted research diagnostics through the platform adapter', () => {
+  function tracked() {
+    const settled = vi.fn()
+    const ctx = { ...BUILDER, onFeedback: async () => true, onCallSettled: settled }
+    return { ctx, settled, tools: capture(ctx) }
+  }
+
+  it('normalizes a measure and explicit session without rewriting UUIDs', async () => {
+    route(/^https:\/\/platform\.test\/api\/bills\/HB1001$/, () => ({ json: STATUTE_BILL }))
+    await call('get_bill', { bill_id: 'hb 01001', session_code: ' 2027r ' })
+    expect(seen.map(s => s.url.href)).toContain(P + '/api/bills/HB1001?session_code=2027R')
+    const uuid = '0f8fad5b-d9cb-469f-a165-70867728950e'
+    await callError('get_bill', { bill_id: uuid })
+    expect(paths()).toContain('/api/bills/' + uuid)
+  })
+
+  it('keeps missing and hidden HB9999 identical and separates invalid references and outages', async () => {
+    const { ctx, settled } = tracked()
+    const args = { bill_id: 'HB9999', session_code: '2027R', intent: 'monitor' }
+    await callError('get_bill', { ...args, session_code: ' ' }, ctx)
+    expect(seen).toHaveLength(0)
+    let reply: Reply = { status: 404, json: { detail: 'Bill HB9999 not found' } }
+    route(/^https:\/\/platform\.test\/api\/bills\/HB9999$/, () => reply)
+    const error = async () => (await callError('get_bill', args, ctx)).split('\nfeedback_id:')[0]
+    const missing = await error()
+    reply = { json: billRecord('HB9999', { hidden: true }) }
+    expect(await error()).toBe(missing)
+    reply = { status: 422, json: { detail: 'invalid' } }
+    await error()
+    for (const status of [404, 503]) {
+      reply = { status, json: { detail: 'unavailable' } }
+      await error()
+    }
+    expect(settled.mock.calls.map(([entry]) => entry.quality.diagnostic))
+      .toEqual(['invalid_reference', 'bill_not_found', 'bill_not_found', 'invalid_reference', 'upstream_failure', 'upstream_failure'])
+    for (const [entry] of settled.mock.calls) {
+      expect(entry).toMatchObject({ outcome: 'rejected', quality: { signal: 'failed', intent: 'monitor' } })
+    }
+    expect(JSON.stringify(settled.mock.calls)).not.toContain('HB9999')
+  })
+
+  it('recovers only an explicit alias miss and never invents a committee or citation', async () => {
+    const { ctx, settled } = tracked()
+    const args = { name: 'Synthetic Committee' }
+    let reply: Reply = { status: 404, json: { detail: "no alias for 'Synthetic Committee'" } }
+    route(/^https:\/\/platform\.test\/api\/committees\/resolve-alias$/, () => reply)
+    const miss = await call('resolve_committee', args, ctx)
+    expect(miss.result).toMatchObject({ matched: false, reason: expect.stringContaining('official committee name') })
+    expect(miss.result).not.toHaveProperty('committee_id')
+    expect(miss.provenance).toEqual([])
+    reply = { json: { committee_id: 'abc', canonical_name: 'House Public Health' } }
+    const match = await call('resolve_committee', { name: 'Public Health' }, ctx)
+    expect(match.result.committee_id).toBe('abc')
+    expect(match.provenance[0].source_id).toBe('abc')
+    for (const status of [404, 503]) {
+      reply = { status, json: { detail: 'Not Found' } }
+      await callError('resolve_committee', args, ctx)
+    }
+    expect(settled.mock.calls.map(([entry]) => [entry.quality.signal, entry.quality.diagnostic])).toEqual([
+      ['empty', 'committee_no_match'], ['returned', undefined],
+      ['failed', 'upstream_failure'], ['failed', 'upstream_failure'],
+    ])
+    expect(JSON.stringify(settled.mock.calls)).not.toContain(args.name)
+  })
+
+  it('distinguishes available Code from a failed read without treating either as a timeout', async () => {
+    const { ctx, settled } = tracked()
+    const reply: Reply = { json: CONTEXT }
+    statuteRoutes(reply)
+    await call('get_bill_statutory_context', STATUTE, ctx)
+    reply.status = 503
+    const { result } = await call('get_bill_statutory_context', STATUTE, ctx)
+    expect(result.code_context.available).toBe(false)
+    expect(result.code_context).not.toHaveProperty('timed_out')
+    expect(settled.mock.calls.map(([entry]) => [entry.quality.signal, entry.quality.diagnostic])).toEqual([
+      ['returned', 'context_available'], ['partial', 'context_unavailable'],
+    ])
+  })
+
+  it('aborts only the stalled Code lookup at four seconds and keeps the bill PDF', async () => {
+    const { ctx, settled } = tracked()
+    statuteRoutes({ json: CONTEXT })
+    const fetchNormally = globalThis.fetch
+    const deadline = new AbortController()
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === 4000 ? deadline.signal : realTimeout(ms))
+    vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+      if (!String(input).includes('/code-context')) return fetchNormally(input, init)
+      return new Promise<Response>((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+        deadline.abort()
+      })
+    })
+    try {
+      const { result, provenance } = await call('get_bill_statutory_context', STATUTE, ctx)
+      expect(result.code_context).toMatchObject({ available: false, timed_out: true, reason: expect.stringContaining('4 seconds') })
+      expect(result.bill.bill_id).toBe('HB1001')
+      expect(provenance).toHaveLength(1)
+      expect(provenance[0]).toMatchObject({ source_id: '2027R:HB1001', locator: { url: STATUTE_BILL.pdf_url } })
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+        outcome: 'ok', quality: expect.objectContaining({ signal: 'partial', diagnostic: 'context_timeout' }),
+      }))
+    } finally {
+      timeout.mockRestore()
+    }
+  })
+})

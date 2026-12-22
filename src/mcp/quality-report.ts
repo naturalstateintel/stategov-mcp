@@ -1,9 +1,10 @@
 import { z } from 'zod'
-import { impacts, intents, issues, needs, signals } from './quality'
+import { diagnostics, impacts, intents, issues, needs, signals } from './quality'
 
 const group = z.object({
   traffic: z.enum(['publisher', 'staff', 'other']),
   tool: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/), intent: z.enum(intents).nullable(),
+  diagnostic: z.enum(diagnostics).nullish(),
   signal: z.enum(signals), issue: z.enum(issues).nullable(), impact: z.enum(impacts).nullable(),
   need: z.enum(needs).nullable(), calls: z.number().int().positive(), subscriptions: z.number().int().positive(),
   p95Ms: z.number().int().nonnegative(),
@@ -35,6 +36,7 @@ function summarize(groups: z.infer<typeof group>[]) {
   return {
     calls: count(groups), feedback: count(reports),
     bySignal: Object.fromEntries(signals.map(key => [key, count(groups.filter(g => g.signal === key))])),
+    byDiagnostic: Object.fromEntries(diagnostics.map(key => [key, count(groups.filter(g => g.diagnostic === key))])),
     byIntent: Object.fromEntries([...intents, null].map(key => [key ?? 'unspecified', count(groups.filter(g => g.intent === key))])),
     reports, observations,
   }
